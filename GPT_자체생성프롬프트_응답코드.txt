@@ -1,0 +1,4074 @@
+# -*- coding: utf-8 -*-
+"""
+anova_analysis.py
+Python 3.14용 ANOVA 통합 분석 프로그램
+
+설치:
+python -m pip install --upgrade pip
+python -m pip install "pandas>=2.3.3" numpy scipy statsmodels matplotlib seaborn openpyxl patsy
+"""
+
+from __future__ import annotations
+
+import base64
+import html
+import io
+import itertools
+import logging
+import math
+import platform
+import sys
+import traceback
+import warnings
+import webbrowser
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+
+# ============================================================
+# 사용자 설정
+# ============================================================
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_FILE = BASE_DIR / "data.xlsx"
+REPORT_DIR = BASE_DIR / "report"
+LOG_FILE = REPORT_DIR / "anova_analysis.log"
+
+PROGRAM_NAME = "ANOVA 통합 분석 프로그램"
+PROGRAM_VERSION = "1.0.0"
+
+# None 또는 빈 목록이면 GUI/콘솔에서 선택
+DEPENDENT_VARIABLE: Optional[str] = None
+FACTOR_VARIABLES: list[str] = []
+
+ALPHA = 0.05
+INCLUDE_INTERACTIONS = True
+INTERACTION_MODE = "two_way"  # main, two_way, full
+RUN_POSTHOC = True
+POSTHOC_CORRECTION = "holm"   # bonferroni, holm, fdr_bh
+AUTO_OPEN_REPORT = True
+
+MAX_GRAPH_LEVELS = 30
+MAX_INTERACTION_PLOTS = 6
+MAX_SIMPLE_EFFECT_ROWS = 500
+
+try:
+    import numpy as np
+    import pandas as pd
+    import scipy
+    from scipy import stats
+    from scipy.stats import studentized_range
+
+    import matplotlib
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+
+    import statsmodels
+    import statsmodels.api as sm
+    import statsmodels.formula.api as smf
+
+    from statsmodels.stats.anova import anova_lm
+    from statsmodels.stats.multicomp import pairwise_tukeyhsd
+    from statsmodels.stats.multitest import multipletests
+    from statsmodels.stats.oneway import anova_oneway
+
+except ImportError as exc:
+    missing = getattr(exc, "name", str(exc))
+    print(
+        "\n[패키지 오류]\n"
+        f"필수 패키지를 불러올 수 없습니다: {missing}\n\n"
+        "다음 명령을 실행하십시오.\n"
+        'python -m pip install "pandas>=2.3.3" numpy scipy '
+        "statsmodels matplotlib seaborn openpyxl patsy"
+    )
+    raise SystemExit(1) from exc
+
+
+# ============================================================
+# 데이터 클래스
+# ============================================================
+
+class AnalysisError(Exception):
+    """사용자가 이해할 수 있는 분석 오류."""
+
+
+@dataclass
+class AnalysisConfig:
+    """ANOVA 분석 설정."""
+
+    dependent: str
+    factors: list[str]
+    alpha: float = 0.05
+    interaction_mode: str = "two_way"
+    run_posthoc: bool = True
+    correction: str = "holm"
+    auto_open: bool = True
+
+    @property
+    def include_interactions(self) -> bool:
+        return self.interaction_mode != "main"
+
+    @property
+    def analysis_type(self) -> str:
+        count = len(self.factors)
+        if count == 1:
+            return "일원분산분석"
+        if count == 2:
+            return "이원분산분석"
+        return f"{count}원 다원 요인분산분석"
+
+
+@dataclass
+class DataAudit:
+    """데이터 품질 점검 결과."""
+
+    source_rows: int
+    source_columns: int
+    duplicate_rows: int
+    numeric_columns: list[str]
+    categorical_columns: list[str]
+    missing_by_column: dict[str, int]
+    selected_missing_rows: int = 0
+    invalid_numeric_rows: int = 0
+    infinite_rows: int = 0
+    before_rows: int = 0
+    after_rows: int = 0
+    excluded_rows: list[int] = field(default_factory=list)
+    factor_levels: dict[str, int] = field(default_factory=dict)
+    group_sizes: Optional[pd.DataFrame] = None
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ModelBundle:
+    """적합 모형과 ANOVA 결과."""
+
+    model: Any
+    formula: str
+    type2: pd.DataFrame
+    type3: Optional[pd.DataFrame]
+    use_type3: bool
+    unbalanced: bool
+    residual_df: float
+    rank: int
+    design_columns: int
+
+
+@dataclass
+class AssumptionResults:
+    """가정 검정 결과."""
+
+    table: pd.DataFrame
+    groups: list[np.ndarray]
+    labels: list[str]
+    shapiro_p: float = np.nan
+    levene_p: float = np.nan
+    brown_p: float = np.nan
+    bartlett_p: float = np.nan
+    shapiro_sampled: bool = False
+    notes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class AnalysisResults:
+    """전체 분석 결과."""
+
+    config: AnalysisConfig
+    audit: DataAudit
+    data: pd.DataFrame
+    internal_data: pd.DataFrame
+    column_map: dict[str, str]
+    reverse_map: dict[str, str]
+    overall_stats: pd.DataFrame
+    factor_stats: dict[str, pd.DataFrame]
+    cell_stats: pd.DataFrame
+    bundle: ModelBundle
+    assumptions: AssumptionResults
+    robust_tests: pd.DataFrame
+    posthoc: dict[str, pd.DataFrame]
+    simple_effects: pd.DataFrame
+    influence: pd.DataFrame
+    plots: dict[str, str]
+    interpretations: list[str]
+    limitations: list[str]
+    errors: list[str]
+
+
+# ============================================================
+# 공통 유틸리티
+# ============================================================
+
+def setup_logging() -> None:
+    """보고서 폴더와 UTF-8 로그를 설정한다."""
+    REPORT_DIR.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        filename=LOG_FILE,
+        level=logging.INFO,
+        encoding="utf-8",
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        force=True,
+    )
+    logging.info("=" * 70)
+    logging.info("%s %s 시작", PROGRAM_NAME, PROGRAM_VERSION)
+
+
+def print_step(message: str) -> None:
+    """진행 상황을 콘솔과 로그에 출력한다."""
+    print(f"[진행] {message}")
+    logging.info(message)
+
+
+def safe_float(value: Any) -> float:
+    """값을 안전하게 유한한 실수로 변환한다."""
+    try:
+        number = float(value)
+        return number if np.isfinite(number) else np.nan
+    except (TypeError, ValueError):
+        return np.nan
+
+
+def significance_mark(p_value: Any) -> str:
+    """p값의 유의성 표시를 반환한다."""
+    p = safe_float(p_value)
+    if np.isnan(p):
+        return ""
+    if p < 0.001:
+        return "***"
+    if p < 0.01:
+        return "**"
+    if p < 0.05:
+        return "*"
+    return "ns"
+
+
+def format_p(p_value: Any) -> str:
+    """p값을 보고서 문자열로 변환한다."""
+    p = safe_float(p_value)
+    if np.isnan(p):
+        return "계산 불가"
+    if p < 0.001:
+        return "p < 0.001"
+    return f"p = {p:.4f}"
+
+
+def format_number(value: Any, digits: int = 4) -> str:
+    """수치를 보고서 문자열로 변환한다."""
+    number = safe_float(value)
+    if np.isnan(number):
+        return "계산 불가"
+    return f"{number:,.{digits}f}"
+
+
+def effect_size_label(value: Any) -> str:
+    """효과크기의 참고적 해석을 반환한다."""
+    number = safe_float(value)
+    if np.isnan(number):
+        return "해석 불가"
+    if number < 0.01:
+        return "매우 작음"
+    if number < 0.06:
+        return "작음"
+    if number < 0.14:
+        return "중간"
+    return "큼"
+
+
+def correction_name(method: str) -> str:
+    """다중검정 보정 방식의 표시 이름."""
+    return {
+        "bonferroni": "Bonferroni",
+        "holm": "Holm",
+        "fdr_bh": "Benjamini-Hochberg FDR",
+    }.get(method, method)
+
+
+def dataframe_to_html(
+    frame: Optional[pd.DataFrame],
+    index: bool = False,
+    max_rows: Optional[int] = None,
+) -> str:
+    """DataFrame을 가로 스크롤 HTML 표로 변환한다."""
+    if frame is None or frame.empty:
+        return '<p class="note">표시할 결과가 없습니다.</p>'
+
+    display = frame.copy()
+    truncated = False
+
+    if max_rows is not None and len(display) > max_rows:
+        display = display.head(max_rows)
+        truncated = True
+
+    for column in display.columns:
+        if pd.api.types.is_float_dtype(display[column]):
+            display[column] = display[column].map(
+                lambda x: "" if pd.isna(x) else f"{x:,.5g}"
+            )
+
+    table = display.to_html(
+        index=index,
+        border=0,
+        escape=True,
+        classes="data-table",
+        na_rep="계산 불가",
+    )
+
+    note = ""
+    if truncated:
+        note = (
+            f'<p class="warning">전체 {len(frame):,}행 중 '
+            f'처음 {max_rows:,}행만 표시했습니다.</p>'
+        )
+
+    return f'<div class="table-wrapper">{table}</div>{note}'
+
+
+def list_to_html(items: list[str], css_class: str = "") -> str:
+    """문자열 목록을 HTML 목록으로 변환한다."""
+    if not items:
+        return '<p class="note">해당 내용이 없습니다.</p>'
+
+    class_text = f' class="{html.escape(css_class)}"' if css_class else ""
+    body = "".join(f"<li>{html.escape(str(item))}</li>" for item in items)
+    return f"<ul{class_text}>{body}</ul>"
+
+
+def figure_to_base64(fig: plt.Figure) -> str:
+    """그래프를 Base64 PNG 문자열로 변환한다."""
+    buffer = io.BytesIO()
+    try:
+        fig.savefig(
+            buffer,
+            format="png",
+            dpi=160,
+            bbox_inches="tight",
+            facecolor="white",
+        )
+        buffer.seek(0)
+        return base64.b64encode(buffer.read()).decode("ascii")
+    finally:
+        buffer.close()
+        plt.close(fig)
+
+
+def graph_html(title: str, image: str) -> str:
+    """Base64 이미지를 HTML figure로 만든다."""
+    return (
+        '<figure class="plot-card">'
+        f"<figcaption>{html.escape(title)}</figcaption>"
+        f'<img src="data:image/png;base64,{image}" '
+        f'alt="{html.escape(title)}">'
+        "</figure>"
+    )
+
+
+# ============================================================
+# 데이터 로딩
+# ============================================================
+
+def load_data(path: Path) -> tuple[pd.DataFrame, str]:
+    """data.xlsx 첫 번째 시트를 불러온다."""
+    if not path.exists():
+        raise AnalysisError(
+            f"입력 파일을 찾을 수 없습니다: {path.name}\n"
+            "anova_analysis.py와 같은 폴더에 data.xlsx를 배치하십시오."
+        )
+
+    try:
+        excel = pd.ExcelFile(path, engine="openpyxl")
+        if not excel.sheet_names:
+            raise AnalysisError("엑셀 파일에 읽을 수 있는 시트가 없습니다.")
+
+        sheet_name = excel.sheet_names[0]
+        data = pd.read_excel(excel, sheet_name=sheet_name)
+
+    except AnalysisError:
+        raise
+    except Exception as exc:
+        raise AnalysisError(
+            f"data.xlsx를 읽는 중 오류가 발생했습니다: {exc}"
+        ) from exc
+
+    if data.empty:
+        raise AnalysisError("첫 번째 시트에 분석할 데이터가 없습니다.")
+
+    data.columns = [str(column).strip() for column in data.columns]
+
+    if any(not column for column in data.columns):
+        raise AnalysisError("빈 열 이름이 있습니다.")
+
+    duplicate_columns = pd.Index(data.columns)[
+        pd.Index(data.columns).duplicated()
+    ].tolist()
+
+    if duplicate_columns:
+        raise AnalysisError(
+            "중복된 열 이름이 있습니다: "
+            + ", ".join(map(str, duplicate_columns))
+        )
+
+    data = data.dropna(axis=0, how="all").dropna(axis=1, how="all").copy()
+
+    if data.empty:
+        raise AnalysisError("빈 행과 열을 제외한 후 분석 데이터가 없습니다.")
+
+    # 첫 번째 행이 헤더이므로 DataFrame index 0은 Excel 2행이다.
+    data["_원본엑셀행"] = data.index.to_numpy() + 2
+
+    return data.reset_index(drop=True), sheet_name
+
+
+def make_initial_audit(data: pd.DataFrame) -> DataAudit:
+    """선택 전 데이터 품질 정보를 계산한다."""
+    columns = [c for c in data.columns if c != "_원본엑셀행"]
+    numeric = [
+        c for c in columns
+        if pd.api.types.is_numeric_dtype(data[c])
+    ]
+    categorical = [c for c in columns if c not in numeric]
+
+    return DataAudit(
+        source_rows=len(data),
+        source_columns=len(columns),
+        duplicate_rows=int(data[columns].duplicated().sum()),
+        numeric_columns=numeric,
+        categorical_columns=categorical,
+        missing_by_column={
+            column: int(data[column].isna().sum())
+            for column in columns
+        },
+    )
+
+
+# ============================================================
+# GUI 및 콘솔 변수 선택
+# ============================================================
+
+def select_variables_gui(
+    columns: list[str],
+    numeric_columns: list[str],
+) -> Optional[AnalysisConfig]:
+    """tkinter GUI에서 분석 설정을 선택한다."""
+    try:
+        import tkinter as tk
+        from tkinter import messagebox, ttk
+    except Exception as exc:
+        logging.warning("tkinter를 불러올 수 없음: %s", exc)
+        return None
+
+    result: dict[str, Any] = {}
+    root: Any = None
+
+    try:
+        root = tk.Tk()
+        root.title("ANOVA 분석 설정")
+        root.geometry("730x700")
+        root.minsize(650, 600)
+
+        main = ttk.Frame(root, padding=16)
+        main.pack(fill="both", expand=True)
+
+        ttk.Label(
+            main,
+            text="ANOVA 분석 설정",
+            font=("", 16, "bold"),
+        ).pack(anchor="w", pady=(0, 12))
+
+        ttk.Label(main, text="종속변수").pack(anchor="w")
+        dependent_var = tk.StringVar(
+            value=numeric_columns[0] if numeric_columns else columns[0]
+        )
+        ttk.Combobox(
+            main,
+            textvariable=dependent_var,
+            values=columns,
+            state="readonly",
+        ).pack(fill="x", pady=(3, 12))
+
+        ttk.Label(
+            main,
+            text="요인 변수 — Ctrl 또는 Shift로 여러 개 선택",
+        ).pack(anchor="w")
+
+        list_frame = ttk.Frame(main)
+        list_frame.pack(fill="both", expand=True, pady=(3, 12))
+
+        factor_list = tk.Listbox(
+            list_frame,
+            selectmode=tk.MULTIPLE,
+            exportselection=False,
+            height=13,
+        )
+        scrollbar = ttk.Scrollbar(
+            list_frame,
+            orient="vertical",
+            command=factor_list.yview,
+        )
+        factor_list.configure(yscrollcommand=scrollbar.set)
+
+        factor_list.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        for column in columns:
+            factor_list.insert(tk.END, column)
+
+        options = ttk.Frame(main)
+        options.pack(fill="x", pady=5)
+
+        ttk.Label(options, text="모형 구성").grid(
+            row=0, column=0, sticky="w", padx=(0, 12), pady=4
+        )
+        interaction_var = tk.StringVar(
+            value=INTERACTION_MODE
+            if INTERACTION_MODE in {"main", "two_way", "full"}
+            else "two_way"
+        )
+        ttk.Combobox(
+            options,
+            textvariable=interaction_var,
+            values=["main", "two_way", "full"],
+            state="readonly",
+            width=18,
+        ).grid(row=0, column=1, sticky="w", pady=4)
+
+        ttk.Label(
+            options,
+            text="main=주효과, two_way=2원 교호작용, full=전체 교호작용",
+        ).grid(row=0, column=2, sticky="w", padx=8, pady=4)
+
+        ttk.Label(options, text="유의수준").grid(
+            row=1, column=0, sticky="w", pady=4
+        )
+        alpha_var = tk.StringVar(value=str(ALPHA))
+        ttk.Entry(
+            options,
+            textvariable=alpha_var,
+            width=12,
+        ).grid(row=1, column=1, sticky="w", pady=4)
+
+        ttk.Label(options, text="다중검정 보정").grid(
+            row=2, column=0, sticky="w", pady=4
+        )
+        correction_var = tk.StringVar(value=POSTHOC_CORRECTION)
+        ttk.Combobox(
+            options,
+            textvariable=correction_var,
+            values=["bonferroni", "holm", "fdr_bh"],
+            state="readonly",
+            width=18,
+        ).grid(row=2, column=1, sticky="w", pady=4)
+
+        posthoc_var = tk.BooleanVar(value=RUN_POSTHOC)
+        auto_open_var = tk.BooleanVar(value=AUTO_OPEN_REPORT)
+
+        ttk.Checkbutton(
+            options,
+            text="유의한 주효과에 대해 사후검정 실행",
+            variable=posthoc_var,
+        ).grid(row=3, column=0, columnspan=3, sticky="w", pady=4)
+
+        ttk.Checkbutton(
+            options,
+            text="완료 후 HTML 보고서 자동 열기",
+            variable=auto_open_var,
+        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=4)
+
+        ttk.Label(
+            main,
+            text=(
+                "수치로 코딩된 집단 변수도 요인으로 선택하면 범주형으로 처리됩니다.\n"
+                "full 모형은 모든 고차 교호작용을 포함하므로 충분한 표본이 필요합니다."
+            ),
+            foreground="#555555",
+        ).pack(anchor="w", pady=8)
+
+        buttons = ttk.Frame(main)
+        buttons.pack(fill="x")
+
+        def submit() -> None:
+            dependent = dependent_var.get().strip()
+            factors = [
+                columns[index]
+                for index in factor_list.curselection()
+            ]
+
+            try:
+                alpha = float(alpha_var.get())
+            except ValueError:
+                messagebox.showerror(
+                    "입력 오류",
+                    "유의수준을 숫자로 입력하십시오.",
+                )
+                return
+
+            if not 0 < alpha < 1:
+                messagebox.showerror(
+                    "입력 오류",
+                    "유의수준은 0과 1 사이여야 합니다.",
+                )
+                return
+            if not factors:
+                messagebox.showerror(
+                    "입력 오류",
+                    "하나 이상의 요인을 선택하십시오.",
+                )
+                return
+            if dependent in factors:
+                messagebox.showerror(
+                    "입력 오류",
+                    "종속변수와 요인은 동일한 열일 수 없습니다.",
+                )
+                return
+
+            result["config"] = AnalysisConfig(
+                dependent=dependent,
+                factors=factors,
+                alpha=alpha,
+                interaction_mode=interaction_var.get(),
+                run_posthoc=posthoc_var.get(),
+                correction=correction_var.get(),
+                auto_open=auto_open_var.get(),
+            )
+            root.destroy()
+
+        def cancel() -> None:
+            result["cancelled"] = True
+            root.destroy()
+
+        ttk.Button(
+            buttons,
+            text="분석 실행",
+            command=submit,
+        ).pack(side="right", padx=4)
+
+        ttk.Button(
+            buttons,
+            text="취소",
+            command=cancel,
+        ).pack(side="right", padx=4)
+
+        root.protocol("WM_DELETE_WINDOW", cancel)
+        root.mainloop()
+
+        if result.get("cancelled"):
+            raise AnalysisError("사용자가 분석을 취소했습니다.")
+
+        return result.get("config")
+
+    except AnalysisError:
+        raise
+    except Exception as exc:
+        logging.warning("GUI 실행 실패, 콘솔로 전환: %s", exc)
+        if root is not None:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+        return None
+
+
+def select_variables_console(
+    columns: list[str],
+    numeric_columns: list[str],
+) -> AnalysisConfig:
+    """GUI를 사용할 수 없을 때 콘솔로 설정을 입력받는다."""
+    print("\nGUI를 사용할 수 없어 콘솔 방식으로 전환합니다.")
+    print("\n사용 가능한 열:")
+
+    for index, column in enumerate(columns, start=1):
+        marker = " [숫자형]" if column in numeric_columns else ""
+        print(f"  {index}. {column}{marker}")
+
+    try:
+        dependent_index = int(
+            input("\n종속변수 번호: ").strip()
+        ) - 1
+
+        factor_input = input(
+            "요인 번호를 쉼표로 구분해 입력: "
+        ).strip()
+
+        factor_indices = [
+            int(item.strip()) - 1
+            for item in factor_input.split(",")
+            if item.strip()
+        ]
+
+        if dependent_index not in range(len(columns)):
+            raise ValueError
+        if not factor_indices:
+            raise ValueError
+        if any(index not in range(len(columns)) for index in factor_indices):
+            raise ValueError
+
+        dependent = columns[dependent_index]
+        factors = list(dict.fromkeys(
+            columns[index] for index in factor_indices
+        ))
+
+        if dependent in factors:
+            raise AnalysisError(
+                "종속변수와 요인은 동일한 열일 수 없습니다."
+            )
+
+        mode = (
+            input(
+                "모형 구성(main/two_way/full, 기본 two_way): "
+            ).strip().lower()
+            or "two_way"
+        )
+
+        if mode not in {"main", "two_way", "full"}:
+            raise AnalysisError(
+                "모형 구성은 main, two_way 또는 full이어야 합니다."
+            )
+
+        alpha_input = input(
+            f"유의수준(기본 {ALPHA}): "
+        ).strip()
+        alpha = float(alpha_input) if alpha_input else ALPHA
+
+        if not 0 < alpha < 1:
+            raise AnalysisError("유의수준은 0과 1 사이여야 합니다.")
+
+        run_posthoc = (
+            input("사후검정을 실행합니까? (Y/n): ")
+            .strip().lower()
+            != "n"
+        )
+        auto_open = (
+            input("보고서를 자동으로 엽니까? (Y/n): ")
+            .strip().lower()
+            != "n"
+        )
+
+        return AnalysisConfig(
+            dependent=dependent,
+            factors=factors,
+            alpha=alpha,
+            interaction_mode=mode,
+            run_posthoc=run_posthoc,
+            correction=POSTHOC_CORRECTION,
+            auto_open=auto_open,
+        )
+
+    except EOFError as exc:
+        raise AnalysisError(
+            "GUI와 콘솔을 모두 사용할 수 없습니다. 코드 상단의 "
+            "DEPENDENT_VARIABLE과 FACTOR_VARIABLES를 지정하십시오."
+        ) from exc
+    except ValueError as exc:
+        raise AnalysisError(
+            "올바른 열 번호와 숫자를 입력하십시오."
+        ) from exc
+
+
+def get_analysis_config(
+    data: pd.DataFrame,
+    audit: DataAudit,
+) -> AnalysisConfig:
+    """상단 설정 또는 GUI/콘솔에서 분석 설정을 가져온다."""
+    columns = [
+        column for column in data.columns
+        if column != "_원본엑셀행"
+    ]
+
+    if DEPENDENT_VARIABLE is not None and FACTOR_VARIABLES:
+        config = AnalysisConfig(
+            dependent=DEPENDENT_VARIABLE,
+            factors=list(FACTOR_VARIABLES),
+            alpha=ALPHA,
+            interaction_mode=(
+                INTERACTION_MODE if INCLUDE_INTERACTIONS else "main"
+            ),
+            run_posthoc=RUN_POSTHOC,
+            correction=POSTHOC_CORRECTION,
+            auto_open=AUTO_OPEN_REPORT,
+        )
+    else:
+        config = select_variables_gui(
+            columns,
+            audit.numeric_columns,
+        )
+        if config is None:
+            config = select_variables_console(
+                columns,
+                audit.numeric_columns,
+            )
+
+    selected = [config.dependent, *config.factors]
+    unknown = [name for name in selected if name not in columns]
+
+    if unknown:
+        raise AnalysisError(
+            "선택한 열을 찾을 수 없습니다: " + ", ".join(unknown)
+        )
+    if not config.factors:
+        raise AnalysisError("하나 이상의 요인 변수가 필요합니다.")
+    if config.dependent in config.factors:
+        raise AnalysisError("종속변수와 요인은 서로 달라야 합니다.")
+    if not 0 < config.alpha < 1:
+        raise AnalysisError("유의수준은 0과 1 사이여야 합니다.")
+    if config.interaction_mode not in {"main", "two_way", "full"}:
+        raise AnalysisError("지원하지 않는 교호작용 설정입니다.")
+    if config.correction not in {"bonferroni", "holm", "fdr_bh"}:
+        raise AnalysisError("지원하지 않는 다중검정 보정 방식입니다.")
+
+    if len(config.factors) == 1:
+        config.interaction_mode = "main"
+
+    return config
+
+
+# ============================================================
+# 데이터 준비와 검증
+# ============================================================
+
+def prepare_analysis_data(
+    data: pd.DataFrame,
+    config: AnalysisConfig,
+    audit: DataAudit,
+) -> pd.DataFrame:
+    """결측·비수치·무한대 값을 제외하고 분석 데이터를 준비한다."""
+    selected = [config.dependent, *config.factors]
+    work = data[selected + ["_원본엑셀행"]].copy()
+
+    audit.before_rows = len(work)
+    audit.selected_missing_rows = int(
+        work[selected].isna().any(axis=1).sum()
+    )
+
+    print("\n[결측값 정보]")
+    for column in selected:
+        count = int(work[column].isna().sum())
+        print(f"  {column}: {count:,}개")
+
+    print(
+        "  분석 대상 열에 결측값이 있는 행: "
+        f"{audit.selected_missing_rows:,}개"
+    )
+
+    original_response = work[config.dependent].copy()
+    converted_response = pd.to_numeric(
+        original_response,
+        errors="coerce",
+    )
+
+    invalid_numeric = (
+        original_response.notna()
+        & converted_response.isna()
+    )
+    audit.invalid_numeric_rows = int(invalid_numeric.sum())
+
+    infinite_mask = (
+        converted_response.notna()
+        & ~np.isfinite(converted_response)
+    )
+    audit.infinite_rows = int(infinite_mask.sum())
+
+    work[config.dependent] = converted_response.replace(
+        [np.inf, -np.inf],
+        np.nan,
+    )
+
+    for factor in config.factors:
+        work[factor] = work[factor].map(
+            lambda value: (
+                np.nan
+                if pd.isna(value) or str(value).strip() == ""
+                else str(value).strip()
+            )
+        )
+
+    excluded_mask = work[selected].isna().any(axis=1)
+    audit.excluded_rows = (
+        work.loc[excluded_mask, "_원본엑셀행"]
+        .astype(int)
+        .tolist()
+    )
+
+    prepared = work.loc[~excluded_mask].copy()
+    audit.after_rows = len(prepared)
+
+    print(f"  처리 전 표본 수: {audit.before_rows:,}")
+    print(f"  처리 후 표본 수: {audit.after_rows:,}")
+    print(f"  제외 표본 수: {len(audit.excluded_rows):,}")
+
+    if audit.invalid_numeric_rows:
+        audit.warnings.append(
+            "종속변수에서 숫자로 변환할 수 없는 값이 있는 "
+            f"{audit.invalid_numeric_rows}행을 제외했습니다."
+        )
+
+    if audit.infinite_rows:
+        audit.warnings.append(
+            f"무한대 값이 있는 {audit.infinite_rows}행을 제외했습니다."
+        )
+
+    if audit.excluded_rows:
+        audit.warnings.append(
+            "분석 대상 열에 유효하지 않은 값이 있는 "
+            f"{len(audit.excluded_rows)}행을 완전 사례 방식으로 제외했습니다."
+        )
+
+    if len(prepared) < 3:
+        raise AnalysisError(
+            "유효한 표본이 3개 미만이므로 ANOVA를 수행할 수 없습니다."
+        )
+
+    if prepared[config.dependent].nunique() < 2:
+        raise AnalysisError(
+            "종속변수에 유효한 변동이 없어 ANOVA를 수행할 수 없습니다."
+        )
+
+    for factor in config.factors:
+        levels = int(prepared[factor].nunique())
+        audit.factor_levels[factor] = levels
+
+        if levels < 2:
+            raise AnalysisError(
+                f"요인 '{factor}'의 유효 수준이 하나뿐입니다."
+            )
+
+        if levels > 50:
+            audit.warnings.append(
+                f"요인 '{factor}'에 {levels}개 수준이 있습니다. "
+                "식별자 또는 연속형 변수를 잘못 선택했는지 확인하십시오."
+            )
+
+        prepared[factor] = pd.Categorical(prepared[factor])
+
+    group_sizes = (
+        prepared.groupby(
+            config.factors,
+            observed=True,
+            dropna=False,
+        )
+        .size()
+        .reset_index(name="표본수")
+    )
+    audit.group_sizes = group_sizes
+
+    if (group_sizes["표본수"] < 2).any():
+        audit.warnings.append(
+            "일부 요인 수준 조합의 표본 수가 1개이므로 "
+            "분산 추정과 교호작용 해석이 불안정할 수 있습니다."
+        )
+
+    return prepared.reset_index(drop=True)
+
+
+def make_safe_internal_data(
+    data: pd.DataFrame,
+    config: AnalysisConfig,
+) -> tuple[pd.DataFrame, dict[str, str], dict[str, str]]:
+    """특수문자·공백·한글 열 이름을 안전한 내부 이름으로 변경한다."""
+    selected = [config.dependent, *config.factors]
+
+    column_map = {
+        original: f"V{index:03d}"
+        for index, original in enumerate(selected)
+    }
+    reverse_map = {
+        internal: original
+        for original, internal in column_map.items()
+    }
+
+    internal = data.rename(columns=column_map).copy()
+    return internal, column_map, reverse_map
+
+
+# ============================================================
+# 기술통계
+# ============================================================
+
+def descriptive_row(
+    values: pd.Series,
+    alpha: float,
+) -> dict[str, float]:
+    """한 집단의 기술통계를 계산한다."""
+    clean = pd.to_numeric(
+        values,
+        errors="coerce",
+    ).dropna().astype(float)
+
+    n = len(clean)
+
+    if n == 0:
+        return {
+            "표본수": 0,
+            "평균": np.nan,
+            "표준편차": np.nan,
+            "표준오차": np.nan,
+            "중앙값": np.nan,
+            "최솟값": np.nan,
+            "25% 분위수": np.nan,
+            "75% 분위수": np.nan,
+            "최댓값": np.nan,
+            "95% CI 하한": np.nan,
+            "95% CI 상한": np.nan,
+        }
+
+    mean = float(clean.mean())
+    standard_deviation = (
+        float(clean.std(ddof=1)) if n > 1 else np.nan
+    )
+    standard_error = (
+        standard_deviation / math.sqrt(n)
+        if n > 1 else np.nan
+    )
+
+    if n > 1 and np.isfinite(standard_error):
+        critical = float(
+            stats.t.ppf(1 - alpha / 2, n - 1)
+        )
+        lower = mean - critical * standard_error
+        upper = mean + critical * standard_error
+    else:
+        lower = np.nan
+        upper = np.nan
+
+    return {
+        "표본수": n,
+        "평균": mean,
+        "표준편차": standard_deviation,
+        "표준오차": standard_error,
+        "중앙값": float(clean.median()),
+        "최솟값": float(clean.min()),
+        "25% 분위수": float(clean.quantile(0.25)),
+        "75% 분위수": float(clean.quantile(0.75)),
+        "최댓값": float(clean.max()),
+        "95% CI 하한": lower,
+        "95% CI 상한": upper,
+    }
+
+
+def calculate_descriptive_statistics(
+    data: pd.DataFrame,
+    config: AnalysisConfig,
+) -> tuple[pd.DataFrame, dict[str, pd.DataFrame], pd.DataFrame]:
+    """전체·요인별·요인 조합별 기술통계를 계산한다."""
+    overall = pd.DataFrame(
+        [descriptive_row(data[config.dependent], config.alpha)],
+        index=["전체"],
+    ).reset_index(names="구분")
+
+    factor_tables: dict[str, pd.DataFrame] = {}
+
+    for factor in config.factors:
+        rows: list[dict[str, Any]] = []
+
+        for level, subset in data.groupby(
+            factor,
+            observed=True,
+        ):
+            row: dict[str, Any] = {factor: str(level)}
+            row.update(
+                descriptive_row(
+                    subset[config.dependent],
+                    config.alpha,
+                )
+            )
+            rows.append(row)
+
+        factor_tables[factor] = pd.DataFrame(rows)
+
+    cell_rows: list[dict[str, Any]] = []
+    group_key: Any = (
+        config.factors[0]
+        if len(config.factors) == 1
+        else config.factors
+    )
+
+    for levels, subset in data.groupby(
+        group_key,
+        observed=True,
+    ):
+        if len(config.factors) == 1:
+            levels = (levels,)
+
+        row = {
+            factor: str(level)
+            for factor, level in zip(config.factors, levels)
+        }
+        row.update(
+            descriptive_row(
+                subset[config.dependent],
+                config.alpha,
+            )
+        )
+        cell_rows.append(row)
+
+    return overall, factor_tables, pd.DataFrame(cell_rows)
+
+
+# ============================================================
+# 1/3 끝
+# 다음 구간은 이 줄 바로 아래에 이어 붙인다.
+# ============================================================
+# ============================================================
+# ANOVA 모형 생성 및 효과크기
+# ============================================================
+
+def build_formula(
+    config: AnalysisConfig,
+    column_map: dict[str, str],
+) -> str:
+    """
+    Sum 대비를 사용해 statsmodels 수식을 생성한다.
+
+    Sum 대비는 불균형 자료의 Type III ANOVA에서 절편과 각 효과를
+    해석하기 위한 대비 코딩으로 사용한다.
+    """
+    response = column_map[config.dependent]
+    factor_terms = [
+        f"C({column_map[factor]}, Sum)"
+        for factor in config.factors
+    ]
+
+    if config.interaction_mode == "main":
+        right_side = " + ".join(factor_terms)
+
+    elif config.interaction_mode == "two_way":
+        terms = list(factor_terms)
+        terms.extend(
+            f"{left}:{right}"
+            for left, right in itertools.combinations(factor_terms, 2)
+        )
+        right_side = " + ".join(terms)
+
+    elif config.interaction_mode == "full":
+        right_side = " * ".join(factor_terms)
+
+    else:
+        raise AnalysisError(
+            f"지원하지 않는 모형 구성입니다: {config.interaction_mode}"
+        )
+
+    return f"{response} ~ {right_side}"
+
+
+def display_term(
+    term: str,
+    reverse_map: dict[str, str],
+) -> str:
+    """statsmodels 내부 모형 항을 원래 요인 이름으로 변환한다."""
+    if term == "Residual":
+        return "잔차"
+    if term == "Intercept":
+        return "절편"
+
+    result = str(term)
+
+    for internal, original in sorted(
+        reverse_map.items(),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    ):
+        result = result.replace(
+            f"C({internal}, Sum)",
+            original,
+        )
+        result = result.replace(
+            f"C({internal})",
+            original,
+        )
+        result = result.replace(internal, original)
+
+    return result.replace(":", " × ")
+
+
+def is_unbalanced(
+    data: pd.DataFrame,
+    factors: list[str],
+) -> bool:
+    """관측된 요인 조합의 표본 수가 동일한지 검사한다."""
+    counts = data.groupby(
+        factors,
+        observed=True,
+    ).size()
+
+    if counts.empty:
+        return False
+
+    return bool(counts.nunique() > 1)
+
+
+def enrich_anova_table(
+    raw_table: pd.DataFrame,
+    reverse_map: dict[str, str],
+    total_corrected_ss: float,
+) -> pd.DataFrame:
+    """
+    statsmodels ANOVA 표에 평균제곱, 유의성, 효과크기를 추가한다.
+
+    Eta squared:
+        SS_effect / SS_total_corrected
+
+    Partial eta squared:
+        SS_effect / (SS_effect + SS_error)
+
+    Omega squared:
+        (SS_effect - df_effect * MS_error) /
+        (SS_total_corrected + MS_error)
+    """
+    result = raw_table.copy()
+    result.index = [
+        display_term(str(index), reverse_map)
+        for index in result.index
+    ]
+
+    result = result.rename(
+        columns={
+            "sum_sq": "제곱합(SS)",
+            "df": "자유도(df)",
+            "F": "F 통계량",
+            "PR(>F)": "p값",
+        }
+    )
+
+    for required in [
+        "제곱합(SS)",
+        "자유도(df)",
+        "F 통계량",
+        "p값",
+    ]:
+        if required not in result.columns:
+            result[required] = np.nan
+
+    result["평균제곱(MS)"] = (
+        result["제곱합(SS)"] / result["자유도(df)"]
+    )
+
+    if "잔차" in result.index:
+        residual_ss = safe_float(
+            result.loc["잔차", "제곱합(SS)"]
+        )
+        residual_df = safe_float(
+            result.loc["잔차", "자유도(df)"]
+        )
+    else:
+        residual_ss = np.nan
+        residual_df = np.nan
+
+    mse = (
+        residual_ss / residual_df
+        if np.isfinite(residual_ss)
+        and np.isfinite(residual_df)
+        and residual_df > 0
+        else np.nan
+    )
+
+    eta_squared: list[float] = []
+    partial_eta_squared: list[float] = []
+    omega_squared: list[float] = []
+
+    for term, row in result.iterrows():
+        effect_ss = safe_float(row["제곱합(SS)"])
+        effect_df = safe_float(row["자유도(df)"])
+
+        if term in {"잔차", "절편"} or not np.isfinite(effect_ss):
+            eta_squared.append(np.nan)
+            partial_eta_squared.append(np.nan)
+            omega_squared.append(np.nan)
+            continue
+
+        eta = (
+            effect_ss / total_corrected_ss
+            if total_corrected_ss > 0
+            else np.nan
+        )
+
+        partial_eta = (
+            effect_ss / (effect_ss + residual_ss)
+            if np.isfinite(residual_ss)
+            and effect_ss + residual_ss > 0
+            else np.nan
+        )
+
+        omega = (
+            (effect_ss - effect_df * mse)
+            / (total_corrected_ss + mse)
+            if np.isfinite(effect_df)
+            and np.isfinite(mse)
+            and total_corrected_ss + mse > 0
+            else np.nan
+        )
+
+        # 표본 오차로 음수가 될 수 있는 omega squared는
+        # 계산값을 그대로 보고하되 해석 시 0에 가까운 효과로 본다.
+        eta_squared.append(eta)
+        partial_eta_squared.append(partial_eta)
+        omega_squared.append(omega)
+
+    result["Eta squared"] = eta_squared
+    result["Partial eta squared"] = partial_eta_squared
+    result["Omega squared"] = omega_squared
+    result["유의성"] = result["p값"].map(significance_mark)
+
+    result.index.name = "변동 요인"
+    result = result.reset_index()
+
+    return result[
+        [
+            "변동 요인",
+            "제곱합(SS)",
+            "자유도(df)",
+            "평균제곱(MS)",
+            "F 통계량",
+            "p값",
+            "유의성",
+            "Eta squared",
+            "Partial eta squared",
+            "Omega squared",
+        ]
+    ]
+
+
+def fit_anova_model(
+    internal_data: pd.DataFrame,
+    prepared_data: pd.DataFrame,
+    config: AnalysisConfig,
+    column_map: dict[str, str],
+    reverse_map: dict[str, str],
+) -> ModelBundle:
+    """OLS 모형을 적합하고 Type II 및 조건부 Type III ANOVA를 계산한다."""
+    formula = build_formula(config, column_map)
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("always")
+            model = smf.ols(
+                formula=formula,
+                data=internal_data,
+            ).fit()
+    except Exception as exc:
+        raise AnalysisError(
+            f"ANOVA 모형 적합에 실패했습니다: {exc}"
+        ) from exc
+
+    design_matrix = np.asarray(
+        model.model.exog,
+        dtype=float,
+    )
+    rank = int(np.linalg.matrix_rank(design_matrix))
+    design_columns = int(design_matrix.shape[1])
+
+    if rank < design_columns:
+        raise AnalysisError(
+            "설계행렬의 계수가 부족합니다.\n"
+            "일부 요인 조합이 비어 있거나 요인 간 완전한 선형 종속성이 "
+            "존재할 수 있습니다.\n"
+            f"설계행렬 열 수={design_columns}, 계수={rank}\n"
+            "교호작용 차수를 낮추거나 비어 있는 요인 조합을 보완하십시오."
+        )
+
+    if model.df_resid < 1:
+        raise AnalysisError(
+            "잔차 자유도가 1 미만입니다. 요인 수준과 교호작용 수에 비해 "
+            "표본 수가 부족합니다."
+        )
+
+    if model.df_resid < 5:
+        logging.warning(
+            "잔차 자유도가 5 미만이므로 결과가 매우 불안정할 수 있음: %s",
+            model.df_resid,
+        )
+
+    total_corrected_ss = float(model.centered_tss)
+
+    try:
+        raw_type2 = anova_lm(model, typ=2)
+        type2 = enrich_anova_table(
+            raw_type2,
+            reverse_map,
+            total_corrected_ss,
+        )
+    except Exception as exc:
+        raise AnalysisError(
+            f"Type II ANOVA 계산에 실패했습니다: {exc}"
+        ) from exc
+
+    unbalanced = is_unbalanced(
+        prepared_data,
+        config.factors,
+    )
+    use_type3 = bool(
+        config.include_interactions and unbalanced
+    )
+    type3: Optional[pd.DataFrame] = None
+
+    if use_type3:
+        try:
+            raw_type3 = anova_lm(model, typ=3)
+            type3 = enrich_anova_table(
+                raw_type3,
+                reverse_map,
+                total_corrected_ss,
+            )
+        except Exception as exc:
+            logging.exception("Type III ANOVA 계산 실패")
+            type3 = None
+            logging.warning(
+                "Type III ANOVA를 계산하지 못해 Type II 결과만 사용: %s",
+                exc,
+            )
+
+    return ModelBundle(
+        model=model,
+        formula=formula,
+        type2=type2,
+        type3=type3,
+        use_type3=use_type3,
+        unbalanced=unbalanced,
+        residual_df=float(model.df_resid),
+        rank=rank,
+        design_columns=design_columns,
+    )
+
+
+def primary_anova_table(bundle: ModelBundle) -> pd.DataFrame:
+    """자동 해석에 우선 사용할 ANOVA 표를 반환한다."""
+    if bundle.use_type3 and bundle.type3 is not None:
+        return bundle.type3
+    return bundle.type2
+
+
+# ============================================================
+# 가정 검정
+# ============================================================
+
+def create_cell_groups(
+    data: pd.DataFrame,
+    config: AnalysisConfig,
+) -> tuple[list[np.ndarray], list[str]]:
+    """관측된 요인 조합별 종속변수 배열을 만든다."""
+    groups: list[np.ndarray] = []
+    labels: list[str] = []
+
+    group_key: Any = (
+        config.factors[0]
+        if len(config.factors) == 1
+        else config.factors
+    )
+
+    for levels, subset in data.groupby(
+        group_key,
+        observed=True,
+    ):
+        if len(config.factors) == 1:
+            levels = (levels,)
+
+        values = (
+            pd.to_numeric(
+                subset[config.dependent],
+                errors="coerce",
+            )
+            .dropna()
+            .to_numpy(dtype=float)
+        )
+
+        if len(values) == 0:
+            continue
+
+        label = " / ".join(
+            f"{factor}={level}"
+            for factor, level in zip(config.factors, levels)
+        )
+        groups.append(values)
+        labels.append(label)
+
+    return groups, labels
+
+
+def test_assumptions(
+    data: pd.DataFrame,
+    config: AnalysisConfig,
+    model: Any,
+) -> AssumptionResults:
+    """잔차 정규성 및 집단별 등분산성을 검정한다."""
+    rows: list[dict[str, Any]] = []
+    notes: list[str] = []
+
+    residuals = np.asarray(model.resid, dtype=float)
+    residuals = residuals[np.isfinite(residuals)]
+
+    shapiro_p = np.nan
+    shapiro_sampled = False
+
+    if len(residuals) >= 3 and np.ptp(residuals) > 0:
+        test_residuals = residuals
+
+        if len(test_residuals) > 5000:
+            rng = np.random.default_rng(20260731)
+            test_residuals = rng.choice(
+                test_residuals,
+                size=5000,
+                replace=False,
+            )
+            shapiro_sampled = True
+            notes.append(
+                "잔차가 5,000개를 초과하여 고정 난수 시드로 추출한 "
+                "5,000개 표본에 Shapiro–Wilk 검정을 적용했습니다."
+            )
+
+        try:
+            statistic, shapiro_p = stats.shapiro(test_residuals)
+            rows.append(
+                {
+                    "검정": "Shapiro–Wilk",
+                    "통계량": float(statistic),
+                    "p값": float(shapiro_p),
+                    "판정": (
+                        "정규성 위반 가능"
+                        if shapiro_p < config.alpha
+                        else "정규성 위반 증거가 확인되지 않음"
+                    ),
+                }
+            )
+        except Exception as exc:
+            notes.append(
+                f"Shapiro–Wilk 검정을 수행하지 못했습니다: {exc}"
+            )
+    else:
+        notes.append(
+            "잔차 수 또는 잔차 변동이 부족하여 Shapiro–Wilk "
+            "검정을 수행하지 못했습니다."
+        )
+
+    groups, labels = create_cell_groups(data, config)
+    testable_groups = [
+        group for group in groups
+        if len(group) >= 2
+    ]
+
+    levene_p = np.nan
+    brown_p = np.nan
+    bartlett_p = np.nan
+
+    if len(testable_groups) >= 2:
+        try:
+            statistic, levene_p = stats.levene(
+                *testable_groups,
+                center="mean",
+            )
+            rows.append(
+                {
+                    "검정": "Levene(평균 중심)",
+                    "통계량": float(statistic),
+                    "p값": float(levene_p),
+                    "판정": (
+                        "등분산성 위반 가능"
+                        if levene_p < config.alpha
+                        else "등분산성 위반 증거가 확인되지 않음"
+                    ),
+                }
+            )
+        except Exception as exc:
+            notes.append(f"Levene 검정 실패: {exc}")
+
+        try:
+            statistic, brown_p = stats.levene(
+                *testable_groups,
+                center="median",
+            )
+            rows.append(
+                {
+                    "검정": "Brown–Forsythe(중앙값 중심)",
+                    "통계량": float(statistic),
+                    "p값": float(brown_p),
+                    "판정": (
+                        "등분산성 위반 가능"
+                        if brown_p < config.alpha
+                        else "등분산성 위반 증거가 확인되지 않음"
+                    ),
+                }
+            )
+        except Exception as exc:
+            notes.append(f"Brown–Forsythe 검정 실패: {exc}")
+
+        if all(
+            len(group) >= 2
+            and np.var(group, ddof=1) > 0
+            for group in testable_groups
+        ):
+            try:
+                statistic, bartlett_p = stats.bartlett(
+                    *testable_groups
+                )
+                rows.append(
+                    {
+                        "검정": "Bartlett(참고)",
+                        "통계량": float(statistic),
+                        "p값": float(bartlett_p),
+                        "판정": (
+                            "등분산성 위반 가능"
+                            if bartlett_p < config.alpha
+                            else "등분산성 위반 증거가 확인되지 않음"
+                        ),
+                    }
+                )
+            except Exception as exc:
+                notes.append(f"Bartlett 검정 실패: {exc}")
+        else:
+            notes.append(
+                "일부 집단의 분산이 0이므로 Bartlett 검정을 수행하지 않았습니다."
+            )
+    else:
+        notes.append(
+            "표본이 2개 이상인 집단이 부족하여 등분산성 검정을 "
+            "수행하지 못했습니다."
+        )
+
+    table = pd.DataFrame(
+        rows,
+        columns=["검정", "통계량", "p값", "판정"],
+    )
+
+    return AssumptionResults(
+        table=table,
+        groups=groups,
+        labels=labels,
+        shapiro_p=float(shapiro_p),
+        levene_p=float(levene_p),
+        brown_p=float(brown_p),
+        bartlett_p=float(bartlett_p),
+        shapiro_sampled=shapiro_sampled,
+        notes=notes,
+    )
+
+
+# ============================================================
+# 이상치 및 영향점
+# ============================================================
+
+def calculate_influence(
+    data: pd.DataFrame,
+    config: AnalysisConfig,
+    model: Any,
+) -> pd.DataFrame:
+    """잔차, leverage 및 Cook's distance를 계산한다."""
+    try:
+        influence = model.get_influence()
+        summary = influence.summary_frame()
+
+        n = int(model.nobs)
+        parameter_count = int(model.df_model + 1)
+
+        result = pd.DataFrame(
+            {
+                "원본 엑셀 행": data["_원본엑셀행"].to_numpy(),
+                "관측값": data[config.dependent].to_numpy(dtype=float),
+                "적합값": np.asarray(model.fittedvalues, dtype=float),
+                "표준화 잔차": summary[
+                    "standard_resid"
+                ].to_numpy(dtype=float),
+                "외적 스튜던트화 잔차": summary[
+                    "student_resid"
+                ].to_numpy(dtype=float),
+                "Leverage": summary[
+                    "hat_diag"
+                ].to_numpy(dtype=float),
+                "Cook's distance": summary[
+                    "cooks_d"
+                ].to_numpy(dtype=float),
+            }
+        )
+
+        result["|외적 스튜던트화 잔차| > 2"] = (
+            result["외적 스튜던트화 잔차"].abs() > 2
+        )
+        result["Leverage > 2p/n"] = (
+            result["Leverage"] > 2 * parameter_count / n
+        )
+        result["Cook > 4/n"] = (
+            result["Cook's distance"] > 4 / n
+        )
+
+        diagnostic_columns = [
+            "|외적 스튜던트화 잔차| > 2",
+            "Leverage > 2p/n",
+            "Cook > 4/n",
+        ]
+        result["검토 필요"] = result[
+            diagnostic_columns
+        ].any(axis=1)
+
+        return result.sort_values(
+            by=["검토 필요", "Cook's distance"],
+            ascending=[False, False],
+        ).reset_index(drop=True)
+
+    except Exception as exc:
+        raise AnalysisError(
+            f"이상치 및 영향점 계산에 실패했습니다: {exc}"
+        ) from exc
+
+
+# ============================================================
+# 가정 위반 시 보완 분석
+# ============================================================
+
+def run_robust_analysis(
+    config: AnalysisConfig,
+    assumptions: AssumptionResults,
+) -> pd.DataFrame:
+    """
+    일원분산분석에서만 Welch ANOVA와 Kruskal–Wallis 검정을 수행한다.
+
+    다요인 자료에는 일원 검정을 잘못 적용하지 않고 제한사항을 기록한다.
+    """
+    rows: list[dict[str, Any]] = []
+
+    heteroscedastic = (
+        np.isfinite(assumptions.brown_p)
+        and assumptions.brown_p < config.alpha
+    ) or (
+        np.isfinite(assumptions.levene_p)
+        and assumptions.levene_p < config.alpha
+    )
+
+    nonnormal = (
+        np.isfinite(assumptions.shapiro_p)
+        and assumptions.shapiro_p < config.alpha
+    )
+
+    if len(config.factors) != 1:
+        if heteroscedastic or nonnormal:
+            rows.append(
+                {
+                    "분석": "다요인 대체분석 제한",
+                    "통계량": np.nan,
+                    "자유도 1": np.nan,
+                    "자유도 2": np.nan,
+                    "p값": np.nan,
+                    "설명": (
+                        "다요인 자료에 일원 Welch ANOVA 또는 "
+                        "Kruskal–Wallis 검정을 단순 적용하지 않았습니다. "
+                        "강건 표준오차, 일반화최소제곱 또는 전문적인 "
+                        "강건 요인분석을 검토하십시오."
+                    ),
+                }
+            )
+        return pd.DataFrame(rows)
+
+    groups = [
+        group for group in assumptions.groups
+        if len(group) >= 2
+    ]
+
+    if len(groups) < 2:
+        return pd.DataFrame(rows)
+
+    if heteroscedastic:
+        try:
+            welch = anova_oneway(
+                groups,
+                use_var="unequal",
+                welch_correction=True,
+            )
+            rows.append(
+                {
+                    "분석": "Welch ANOVA",
+                    "통계량": float(welch.statistic),
+                    "자유도 1": float(welch.df_num),
+                    "자유도 2": float(welch.df_denom),
+                    "p값": float(welch.pvalue),
+                    "설명": "등분산성 위반에 대한 우선 참고 분석",
+                }
+            )
+        except Exception as exc:
+            logging.exception("Welch ANOVA 실패")
+            rows.append(
+                {
+                    "분석": "Welch ANOVA",
+                    "통계량": np.nan,
+                    "자유도 1": np.nan,
+                    "자유도 2": np.nan,
+                    "p값": np.nan,
+                    "설명": f"계산 실패: {exc}",
+                }
+            )
+
+    if heteroscedastic or nonnormal:
+        try:
+            statistic, p_value = stats.kruskal(*groups)
+            rows.append(
+                {
+                    "분석": "Kruskal–Wallis",
+                    "통계량": float(statistic),
+                    "자유도 1": len(groups) - 1,
+                    "자유도 2": np.nan,
+                    "p값": float(p_value),
+                    "설명": (
+                        "분포 위치 차이에 대한 비모수 참고 분석으로, "
+                        "평균 차이 검정과 완전히 동일하지 않습니다."
+                    ),
+                }
+            )
+        except Exception as exc:
+            logging.exception("Kruskal–Wallis 검정 실패")
+            rows.append(
+                {
+                    "분석": "Kruskal–Wallis",
+                    "통계량": np.nan,
+                    "자유도 1": np.nan,
+                    "자유도 2": np.nan,
+                    "p값": np.nan,
+                    "설명": f"계산 실패: {exc}",
+                }
+            )
+
+    return pd.DataFrame(rows)
+
+
+# ============================================================
+# 사후검정
+# ============================================================
+
+def significant_main_factors(
+    anova_table: pd.DataFrame,
+    config: AnalysisConfig,
+) -> list[str]:
+    """유의한 주효과 요인 목록을 반환한다."""
+    result: list[str] = []
+
+    for factor in config.factors:
+        matching = (
+            anova_table["변동 요인"].astype(str) == factor
+        )
+
+        if not matching.any():
+            continue
+
+        p_value = safe_float(
+            anova_table.loc[matching, "p값"].iloc[0]
+        )
+
+        if np.isfinite(p_value) and p_value < config.alpha:
+            result.append(factor)
+
+    return result
+
+
+def significant_interaction_terms(
+    anova_table: pd.DataFrame,
+    alpha: float,
+) -> list[str]:
+    """유의한 교호작용 항을 반환한다."""
+    terms: list[str] = []
+
+    for _, row in anova_table.iterrows():
+        term = str(row["변동 요인"])
+        p_value = safe_float(row["p값"])
+
+        if (
+            "×" in term
+            and np.isfinite(p_value)
+            and p_value < alpha
+        ):
+            terms.append(term)
+
+    return terms
+
+
+def pairwise_t_tests(
+    data: pd.DataFrame,
+    response: str,
+    factor: str,
+    alpha: float,
+    correction: str,
+    equal_var: bool,
+) -> pd.DataFrame:
+    """쌍별 t 검정과 다중검정 보정을 수행한다."""
+    levels = [
+        str(level)
+        for level in data[factor].cat.categories
+    ]
+    rows: list[dict[str, Any]] = []
+
+    for first_level, second_level in itertools.combinations(
+        levels,
+        2,
+    ):
+        first_values = data.loc[
+            data[factor].astype(str) == first_level,
+            response,
+        ].to_numpy(dtype=float)
+
+        second_values = data.loc[
+            data[factor].astype(str) == second_level,
+            response,
+        ].to_numpy(dtype=float)
+
+        if len(first_values) < 2 or len(second_values) < 2:
+            continue
+
+        test_result = stats.ttest_ind(
+            first_values,
+            second_values,
+            equal_var=equal_var,
+            nan_policy="omit",
+        )
+
+        mean_difference = float(
+            np.mean(first_values) - np.mean(second_values)
+        )
+
+        if equal_var:
+            degrees = len(first_values) + len(second_values) - 2
+
+            pooled_variance = (
+                (len(first_values) - 1)
+                * np.var(first_values, ddof=1)
+                + (len(second_values) - 1)
+                * np.var(second_values, ddof=1)
+            ) / degrees
+
+            standard_error = math.sqrt(
+                pooled_variance
+                * (
+                    1 / len(first_values)
+                    + 1 / len(second_values)
+                )
+            )
+        else:
+            first_component = (
+                np.var(first_values, ddof=1)
+                / len(first_values)
+            )
+            second_component = (
+                np.var(second_values, ddof=1)
+                / len(second_values)
+            )
+            standard_error = math.sqrt(
+                first_component + second_component
+            )
+
+            denominator = (
+                first_component**2 / (len(first_values) - 1)
+                + second_component**2 / (len(second_values) - 1)
+            )
+
+            degrees = (
+                (first_component + second_component) ** 2
+                / denominator
+                if denominator > 0
+                else np.nan
+            )
+
+        critical = (
+            float(stats.t.ppf(1 - alpha / 2, degrees))
+            if np.isfinite(degrees)
+            else np.nan
+        )
+
+        rows.append(
+            {
+                "집단 1": first_level,
+                "집단 2": second_level,
+                "평균 차이": mean_difference,
+                "표준오차": standard_error,
+                "자유도": degrees,
+                "95% CI 하한": (
+                    mean_difference
+                    - critical * standard_error
+                ),
+                "95% CI 상한": (
+                    mean_difference
+                    + critical * standard_error
+                ),
+                "원래 p값": float(test_result.pvalue),
+            }
+        )
+
+    result = pd.DataFrame(rows)
+
+    if result.empty:
+        return result
+
+    reject, adjusted_p, _, _ = multipletests(
+        result["원래 p값"].to_numpy(),
+        alpha=alpha,
+        method=correction,
+    )
+
+    result["보정 방식"] = correction_name(correction)
+    result["보정 p값"] = adjusted_p
+    result["유의 여부"] = reject
+    result["검정"] = (
+        "독립표본 t 검정"
+        if equal_var
+        else "Welch t 검정"
+    )
+
+    return result
+
+
+def tukey_table(
+    data: pd.DataFrame,
+    response: str,
+    factor: str,
+    alpha: float,
+) -> pd.DataFrame:
+    """Tukey HSD 결과를 DataFrame으로 변환한다."""
+    tukey = pairwise_tukeyhsd(
+        endog=data[response].to_numpy(dtype=float),
+        groups=data[factor].astype(str).to_numpy(),
+        alpha=alpha,
+    )
+
+    first_indices, second_indices = (
+        tukey._multicomp.pairindices
+    )
+    unique_groups = tukey._multicomp.groupsunique
+
+    rows: list[dict[str, Any]] = []
+
+    for position, (first, second) in enumerate(
+        zip(first_indices, second_indices)
+    ):
+        rows.append(
+            {
+                "집단 1": str(unique_groups[first]),
+                "집단 2": str(unique_groups[second]),
+                "평균 차이": float(
+                    tukey.meandiffs[position]
+                ),
+                "표준오차": np.nan,
+                "95% CI 하한": float(
+                    tukey.confint[position, 0]
+                ),
+                "95% CI 상한": float(
+                    tukey.confint[position, 1]
+                ),
+                "원래 p값": np.nan,
+                "보정 방식": "Tukey HSD",
+                "보정 p값": float(
+                    tukey.pvalues[position]
+                ),
+                "유의 여부": bool(
+                    tukey.reject[position]
+                ),
+                "검정": "Tukey HSD",
+            }
+        )
+
+    return pd.DataFrame(rows)
+
+
+def games_howell_table(
+    data: pd.DataFrame,
+    response: str,
+    factor: str,
+    alpha: float,
+) -> pd.DataFrame:
+    """
+    Games–Howell 사후검정을 계산한다.
+
+    q = |mean1 - mean2| /
+        sqrt(0.5 * (s1²/n1 + s2²/n2))
+
+    자유도는 Welch–Satterthwaite 근사를 사용한다.
+    p값과 동시 신뢰구간은 studentized range 분포를 사용한다.
+    """
+    summaries: dict[str, dict[str, float]] = {}
+
+    for level, subset in data.groupby(
+        factor,
+        observed=True,
+    ):
+        values = subset[response].to_numpy(dtype=float)
+
+        if len(values) >= 2:
+            summaries[str(level)] = {
+                "n": float(len(values)),
+                "mean": float(np.mean(values)),
+                "variance": float(np.var(values, ddof=1)),
+            }
+
+    group_count = len(summaries)
+    rows: list[dict[str, Any]] = []
+
+    if group_count < 2:
+        return pd.DataFrame()
+
+    for first_name, second_name in itertools.combinations(
+        summaries.keys(),
+        2,
+    ):
+        first = summaries[first_name]
+        second = summaries[second_name]
+
+        first_component = (
+            first["variance"] / first["n"]
+        )
+        second_component = (
+            second["variance"] / second["n"]
+        )
+        variance_sum = first_component + second_component
+
+        df_denominator = (
+            first_component**2 / (first["n"] - 1)
+            + second_component**2 / (second["n"] - 1)
+        )
+
+        if variance_sum <= 0 or df_denominator <= 0:
+            continue
+
+        degrees = variance_sum**2 / df_denominator
+        standard_error = math.sqrt(variance_sum)
+
+        # studentized range 통계량용 표준오차
+        range_standard_error = math.sqrt(
+            variance_sum / 2
+        )
+
+        mean_difference = (
+            first["mean"] - second["mean"]
+        )
+        q_statistic = (
+            abs(mean_difference)
+            / range_standard_error
+        )
+
+        adjusted_p = float(
+            studentized_range.sf(
+                q_statistic,
+                group_count,
+                degrees,
+            )
+        )
+
+        q_critical = float(
+            studentized_range.ppf(
+                1 - alpha,
+                group_count,
+                degrees,
+            )
+        )
+        margin = q_critical * range_standard_error
+
+        rows.append(
+            {
+                "집단 1": first_name,
+                "집단 2": second_name,
+                "평균 차이": mean_difference,
+                "표준오차": standard_error,
+                "자유도": degrees,
+                "q 통계량": q_statistic,
+                "95% CI 하한": mean_difference - margin,
+                "95% CI 상한": mean_difference + margin,
+                "원래 p값": np.nan,
+                "보정 방식": "Games–Howell",
+                "보정 p값": adjusted_p,
+                "유의 여부": adjusted_p < alpha,
+                "검정": "Games–Howell",
+            }
+        )
+
+    return pd.DataFrame(rows)
+
+
+def run_posthoc_tests(
+    data: pd.DataFrame,
+    config: AnalysisConfig,
+    anova_table: pd.DataFrame,
+    assumptions: AssumptionResults,
+) -> dict[str, pd.DataFrame]:
+    """유의한 3수준 이상 주효과에 사후검정을 적용한다."""
+    results: dict[str, pd.DataFrame] = {}
+
+    if not config.run_posthoc:
+        return results
+
+    significant_factors = significant_main_factors(
+        anova_table,
+        config,
+    )
+
+    homoscedastic = not (
+        np.isfinite(assumptions.brown_p)
+        and assumptions.brown_p < config.alpha
+    )
+
+    for factor in significant_factors:
+        level_count = int(data[factor].nunique())
+
+        if level_count < 3:
+            continue
+
+        try:
+            pairwise = pairwise_t_tests(
+                data=data,
+                response=config.dependent,
+                factor=factor,
+                alpha=config.alpha,
+                correction=config.correction,
+                equal_var=homoscedastic,
+            )
+
+            if not pairwise.empty:
+                results[
+                    f"{factor} — 쌍별 검정 및 "
+                    f"{correction_name(config.correction)} 보정"
+                ] = pairwise
+
+        except Exception as exc:
+            logging.exception("%s 쌍별 검정 실패", factor)
+            results[f"{factor} — 쌍별 검정 오류"] = pd.DataFrame(
+                [{"오류": str(exc)}]
+            )
+
+        try:
+            if homoscedastic:
+                results[
+                    f"{factor} — Tukey HSD"
+                ] = tukey_table(
+                    data,
+                    config.dependent,
+                    factor,
+                    config.alpha,
+                )
+
+            elif len(config.factors) == 1:
+                results[
+                    f"{factor} — Games–Howell"
+                ] = games_howell_table(
+                    data,
+                    config.dependent,
+                    factor,
+                    config.alpha,
+                )
+
+        except Exception as exc:
+            logging.exception("%s 사후검정 실패", factor)
+            results[f"{factor} — 사후검정 오류"] = pd.DataFrame(
+                [{"오류": str(exc)}]
+            )
+
+    return results
+
+
+# ============================================================
+# 유의한 교호작용의 단순 비교
+# ============================================================
+
+def run_simple_effects(
+    data: pd.DataFrame,
+    config: AnalysisConfig,
+    anova_table: pd.DataFrame,
+) -> pd.DataFrame:
+    """
+    유의한 교호작용이 있으면 다른 요인 수준 안에서
+    대상 요인의 수준을 Welch t 검정으로 비교한다.
+
+    모든 비교의 p값은 선택된 다중검정 방식으로 함께 보정한다.
+    이 결과는 탐색적 단순 비교로 보고한다.
+    """
+    interaction_terms = significant_interaction_terms(
+        anova_table,
+        config.alpha,
+    )
+
+    if len(config.factors) < 2 or not interaction_terms:
+        return pd.DataFrame()
+
+    rows: list[dict[str, Any]] = []
+
+    for target_factor in config.factors:
+        conditioning_factors = [
+            factor
+            for factor in config.factors
+            if factor != target_factor
+        ]
+
+        group_key: Any = (
+            conditioning_factors[0]
+            if len(conditioning_factors) == 1
+            else conditioning_factors
+        )
+
+        for condition_levels, subset in data.groupby(
+            group_key,
+            observed=True,
+        ):
+            if len(conditioning_factors) == 1:
+                condition_levels = (condition_levels,)
+
+            condition_label = ", ".join(
+                f"{factor}={level}"
+                for factor, level in zip(
+                    conditioning_factors,
+                    condition_levels,
+                )
+            )
+
+            observed_levels = [
+                str(level)
+                for level in subset[
+                    target_factor
+                ].dropna().unique()
+            ]
+
+            for first_level, second_level in itertools.combinations(
+                observed_levels,
+                2,
+            ):
+                first_values = subset.loc[
+                    subset[target_factor].astype(str)
+                    == first_level,
+                    config.dependent,
+                ].to_numpy(dtype=float)
+
+                second_values = subset.loc[
+                    subset[target_factor].astype(str)
+                    == second_level,
+                    config.dependent,
+                ].to_numpy(dtype=float)
+
+                if len(first_values) < 2 or len(second_values) < 2:
+                    continue
+
+                test_result = stats.ttest_ind(
+                    first_values,
+                    second_values,
+                    equal_var=False,
+                    nan_policy="omit",
+                )
+
+                rows.append(
+                    {
+                        "대상 요인": target_factor,
+                        "조건": condition_label,
+                        "수준 1": first_level,
+                        "수준 2": second_level,
+                        "표본수 1": len(first_values),
+                        "표본수 2": len(second_values),
+                        "평균 차이": float(
+                            np.mean(first_values)
+                            - np.mean(second_values)
+                        ),
+                        "원래 p값": float(
+                            test_result.pvalue
+                        ),
+                    }
+                )
+
+                if len(rows) >= MAX_SIMPLE_EFFECT_ROWS:
+                    break
+
+            if len(rows) >= MAX_SIMPLE_EFFECT_ROWS:
+                break
+
+        if len(rows) >= MAX_SIMPLE_EFFECT_ROWS:
+            break
+
+    result = pd.DataFrame(rows)
+
+    if result.empty:
+        return result
+
+    finite_mask = np.isfinite(
+        result["원래 p값"].to_numpy(dtype=float)
+    )
+
+    result["보정 방식"] = correction_name(
+        config.correction
+    )
+    result["보정 p값"] = np.nan
+    result["유의 여부"] = False
+
+    if finite_mask.any():
+        reject, adjusted, _, _ = multipletests(
+            result.loc[finite_mask, "원래 p값"].to_numpy(),
+            alpha=config.alpha,
+            method=config.correction,
+        )
+
+        result.loc[finite_mask, "보정 p값"] = adjusted
+        result.loc[finite_mask, "유의 여부"] = reject
+
+    return result
+
+
+# ============================================================
+# 2/3 끝
+# 다음 3/3 구간을 이 줄 바로 아래에 이어 붙인다.
+# ============================================================
+# ============================================================
+# 한글 폰트 설정
+# ============================================================
+
+def configure_korean_font() -> str:
+    """운영체제에서 사용 가능한 한글 폰트를 자동 설정한다."""
+    from matplotlib import font_manager
+
+    preferred_fonts = [
+        "Malgun Gothic",
+        "Apple SD Gothic Neo",
+        "Noto Sans CJK KR",
+        "Noto Sans KR",
+        "NanumGothic",
+        "Nanum Gothic",
+        "Arial Unicode MS",
+    ]
+
+    available = {
+        font.name
+        for font in font_manager.fontManager.ttflist
+    }
+
+    selected = "DejaVu Sans"
+
+    for font_name in preferred_fonts:
+        if font_name in available:
+            selected = font_name
+            break
+
+    matplotlib.rcParams["font.family"] = selected
+    matplotlib.rcParams["axes.unicode_minus"] = False
+    matplotlib.rcParams["figure.dpi"] = 120
+    matplotlib.rcParams["savefig.dpi"] = 160
+
+    sns.set_theme(
+        style="whitegrid",
+        palette="colorblind",
+        font=selected,
+    )
+
+    return selected
+
+
+# ============================================================
+# 그래프 생성
+# ============================================================
+
+def add_plot_safely(
+    plots: dict[str, str],
+    errors: list[str],
+    title: str,
+    plot_function: Any,
+) -> None:
+    """개별 그래프 실패가 전체 분석을 중단하지 않도록 처리한다."""
+    try:
+        figure = plot_function()
+        plots[title] = figure_to_base64(figure)
+    except Exception as exc:
+        logging.exception("그래프 생성 실패: %s", title)
+        errors.append(f"그래프 '{title}' 생성 실패: {exc}")
+        try:
+            plt.close("all")
+        except Exception:
+            pass
+
+
+def response_histogram(
+    data: pd.DataFrame,
+    config: AnalysisConfig,
+) -> plt.Figure:
+    """종속변수 전체 분포 히스토그램을 생성한다."""
+    figure, axis = plt.subplots(figsize=(7.2, 4.6))
+
+    sns.histplot(
+        data=data,
+        x=config.dependent,
+        kde=True,
+        color="#4472C4",
+        edgecolor="white",
+        ax=axis,
+    )
+
+    axis.axvline(
+        data[config.dependent].mean(),
+        color="#C00000",
+        linestyle="--",
+        linewidth=1.5,
+        label=f"평균={data[config.dependent].mean():.4g}",
+    )
+    axis.set_title(f"{config.dependent} 분포")
+    axis.set_xlabel(config.dependent)
+    axis.set_ylabel("빈도")
+    axis.legend()
+    figure.tight_layout()
+    return figure
+
+
+def box_strip_plot(
+    data: pd.DataFrame,
+    config: AnalysisConfig,
+    factor: str,
+) -> plt.Figure:
+    """집단별 상자그림과 개별 관측값을 생성한다."""
+    width = max(7.5, min(18, data[factor].nunique() * 0.75))
+    figure, axis = plt.subplots(figsize=(width, 5.2))
+
+    plot_data = data.copy()
+    plot_data[factor] = plot_data[factor].astype(str)
+
+    sns.boxplot(
+        data=plot_data,
+        x=factor,
+        y=config.dependent,
+        color="#A9C4EB",
+        showfliers=False,
+        ax=axis,
+    )
+    sns.stripplot(
+        data=plot_data,
+        x=factor,
+        y=config.dependent,
+        color="#333333",
+        alpha=0.55,
+        jitter=0.18,
+        size=3,
+        ax=axis,
+    )
+
+    axis.set_title(f"{factor} 수준별 {config.dependent} 상자그림")
+    axis.tick_params(axis="x", rotation=35)
+    figure.tight_layout()
+    return figure
+
+
+def violin_plot(
+    data: pd.DataFrame,
+    config: AnalysisConfig,
+    factor: str,
+) -> plt.Figure:
+    """집단별 바이올린 플롯을 생성한다."""
+    width = max(7.5, min(18, data[factor].nunique() * 0.75))
+    figure, axis = plt.subplots(figsize=(width, 5.2))
+
+    plot_data = data.copy()
+    plot_data[factor] = plot_data[factor].astype(str)
+
+    sns.violinplot(
+        data=plot_data,
+        x=factor,
+        y=config.dependent,
+        inner="quartile",
+        cut=0,
+        color="#70AD47",
+        ax=axis,
+    )
+
+    axis.set_title(f"{factor} 수준별 {config.dependent} 바이올린 플롯")
+    axis.tick_params(axis="x", rotation=35)
+    figure.tight_layout()
+    return figure
+
+
+def mean_ci_plot(
+    data: pd.DataFrame,
+    config: AnalysisConfig,
+    factor: str,
+) -> plt.Figure:
+    """집단 평균과 t 기반 95% 신뢰구간 그래프를 생성한다."""
+    rows: list[dict[str, Any]] = []
+
+    for level, subset in data.groupby(factor, observed=True):
+        statistics = descriptive_row(
+            subset[config.dependent],
+            config.alpha,
+        )
+        rows.append(
+            {
+                "수준": str(level),
+                "평균": statistics["평균"],
+                "하한": statistics["95% CI 하한"],
+                "상한": statistics["95% CI 상한"],
+            }
+        )
+
+    summary = pd.DataFrame(rows)
+    width = max(7.5, min(18, len(summary) * 0.75))
+    figure, axis = plt.subplots(figsize=(width, 5.0))
+
+    positions = np.arange(len(summary))
+    lower_error = summary["평균"] - summary["하한"]
+    upper_error = summary["상한"] - summary["평균"]
+
+    axis.errorbar(
+        positions,
+        summary["평균"],
+        yerr=np.vstack([lower_error, upper_error]),
+        fmt="o",
+        markersize=7,
+        capsize=5,
+        linewidth=1.5,
+        color="#4472C4",
+        ecolor="#555555",
+    )
+    axis.set_xticks(positions)
+    axis.set_xticklabels(summary["수준"], rotation=35, ha="right")
+    axis.set_title(f"{factor} 수준별 평균 및 95% 신뢰구간")
+    axis.set_xlabel(factor)
+    axis.set_ylabel(config.dependent)
+    figure.tight_layout()
+    return figure
+
+
+def qq_plot(model: Any) -> plt.Figure:
+    """모형 잔차 Q-Q plot을 생성한다."""
+    figure = plt.figure(figsize=(6.2, 5.2))
+    axis = figure.add_subplot(111)
+
+    sm.qqplot(
+        np.asarray(model.resid, dtype=float),
+        line="45",
+        fit=True,
+        ax=axis,
+    )
+    axis.set_title("잔차 정규 Q-Q plot")
+    figure.tight_layout()
+    return figure
+
+
+def residual_fitted_plot(model: Any) -> plt.Figure:
+    """잔차 대 적합값 그래프를 생성한다."""
+    figure, axis = plt.subplots(figsize=(7.0, 4.8))
+
+    fitted = np.asarray(model.fittedvalues, dtype=float)
+    residuals = np.asarray(model.resid, dtype=float)
+
+    axis.scatter(
+        fitted,
+        residuals,
+        alpha=0.65,
+        color="#4472C4",
+        edgecolor="white",
+        linewidth=0.4,
+    )
+    axis.axhline(
+        0,
+        color="#C00000",
+        linestyle="--",
+        linewidth=1.2,
+    )
+    axis.set_title("잔차 대 적합값")
+    axis.set_xlabel("적합값")
+    axis.set_ylabel("잔차")
+    figure.tight_layout()
+    return figure
+
+
+def residual_histogram(model: Any) -> plt.Figure:
+    """잔차 히스토그램을 생성한다."""
+    figure, axis = plt.subplots(figsize=(7.0, 4.6))
+
+    sns.histplot(
+        np.asarray(model.resid, dtype=float),
+        kde=True,
+        color="#ED7D31",
+        edgecolor="white",
+        ax=axis,
+    )
+    axis.axvline(
+        0,
+        color="#333333",
+        linestyle="--",
+        linewidth=1.2,
+    )
+    axis.set_title("잔차 히스토그램")
+    axis.set_xlabel("잔차")
+    axis.set_ylabel("빈도")
+    figure.tight_layout()
+    return figure
+
+
+def cooks_distance_plot(model: Any) -> plt.Figure:
+    """Cook's distance 그래프를 생성한다."""
+    influence = model.get_influence()
+    cooks_distance = np.asarray(
+        influence.cooks_distance[0],
+        dtype=float,
+    )
+    n = len(cooks_distance)
+    threshold = 4 / n
+
+    figure, axis = plt.subplots(figsize=(8.2, 4.8))
+    positions = np.arange(1, n + 1)
+
+    markerline, stemlines, baseline = axis.stem(
+        positions,
+        cooks_distance,
+        linefmt="#4472C4",
+        markerfmt="o",
+        basefmt=" ",
+    )
+    plt.setp(markerline, markersize=3, color="#4472C4")
+    plt.setp(stemlines, linewidth=0.8, color="#4472C4")
+
+    axis.axhline(
+        threshold,
+        color="#C00000",
+        linestyle="--",
+        label=f"참고 기준 4/n={threshold:.4g}",
+    )
+    axis.set_title("Cook's distance")
+    axis.set_xlabel("분석 데이터 행 순서")
+    axis.set_ylabel("Cook's distance")
+    axis.legend()
+    figure.tight_layout()
+    return figure
+
+
+def interaction_plot(
+    data: pd.DataFrame,
+    config: AnalysisConfig,
+    first_factor: str,
+    second_factor: str,
+) -> plt.Figure:
+    """두 요인의 평균 교호작용도를 생성한다."""
+    grouped = (
+        data.groupby(
+            [first_factor, second_factor],
+            observed=True,
+        )[config.dependent]
+        .mean()
+        .reset_index()
+    )
+
+    grouped[first_factor] = grouped[first_factor].astype(str)
+    grouped[second_factor] = grouped[second_factor].astype(str)
+
+    first_levels = list(grouped[first_factor].unique())
+    second_levels = list(grouped[second_factor].unique())
+
+    width = max(7.5, min(18, len(first_levels) * 0.8))
+    figure, axis = plt.subplots(figsize=(width, 5.4))
+
+    positions = np.arange(len(first_levels))
+    palette = sns.color_palette(
+        "colorblind",
+        n_colors=max(1, len(second_levels)),
+    )
+
+    for color, second_level in zip(palette, second_levels):
+        subset = grouped[
+            grouped[second_factor] == second_level
+        ].set_index(first_factor)
+
+        means = [
+            safe_float(
+                subset.loc[level, config.dependent]
+            )
+            if level in subset.index
+            else np.nan
+            for level in first_levels
+        ]
+
+        axis.plot(
+            positions,
+            means,
+            marker="o",
+            linewidth=1.8,
+            markersize=6,
+            label=f"{second_factor}={second_level}",
+            color=color,
+        )
+
+    axis.set_xticks(positions)
+    axis.set_xticklabels(
+        first_levels,
+        rotation=35,
+        ha="right",
+    )
+    axis.set_title(
+        f"교호작용도: {first_factor} × {second_factor}"
+    )
+    axis.set_xlabel(first_factor)
+    axis.set_ylabel(f"{config.dependent} 평균")
+    axis.legend(
+        title=second_factor,
+        bbox_to_anchor=(1.02, 1),
+        loc="upper left",
+    )
+    figure.tight_layout()
+    return figure
+
+
+def create_plots(
+    data: pd.DataFrame,
+    config: AnalysisConfig,
+    model: Any,
+    errors: list[str],
+) -> dict[str, str]:
+    """요구된 그래프를 생성하고 Base64 문자열로 반환한다."""
+    plots: dict[str, str] = {}
+    selected_font = configure_korean_font()
+    logging.info("Matplotlib 선택 폰트: %s", selected_font)
+
+    add_plot_safely(
+        plots,
+        errors,
+        "종속변수 분포 히스토그램",
+        lambda: response_histogram(data, config),
+    )
+
+    for factor in config.factors:
+        level_count = int(data[factor].nunique())
+
+        if level_count > MAX_GRAPH_LEVELS:
+            errors.append(
+                f"요인 '{factor}'의 수준이 {level_count}개여서 "
+                "집단별 상자·바이올린·평균 그래프를 생략했습니다."
+            )
+            continue
+
+        add_plot_safely(
+            plots,
+            errors,
+            f"{factor} — 상자그림 및 개별 관측값",
+            lambda factor=factor: box_strip_plot(
+                data,
+                config,
+                factor,
+            ),
+        )
+        add_plot_safely(
+            plots,
+            errors,
+            f"{factor} — 바이올린 플롯",
+            lambda factor=factor: violin_plot(
+                data,
+                config,
+                factor,
+            ),
+        )
+        add_plot_safely(
+            plots,
+            errors,
+            f"{factor} — 평균 및 95% 신뢰구간",
+            lambda factor=factor: mean_ci_plot(
+                data,
+                config,
+                factor,
+            ),
+        )
+
+    add_plot_safely(
+        plots,
+        errors,
+        "잔차 정규 Q-Q plot",
+        lambda: qq_plot(model),
+    )
+    add_plot_safely(
+        plots,
+        errors,
+        "잔차 대 적합값",
+        lambda: residual_fitted_plot(model),
+    )
+    add_plot_safely(
+        plots,
+        errors,
+        "잔차 히스토그램",
+        lambda: residual_histogram(model),
+    )
+    add_plot_safely(
+        plots,
+        errors,
+        "Cook's distance",
+        lambda: cooks_distance_plot(model),
+    )
+
+    interaction_pairs = list(
+        itertools.combinations(config.factors, 2)
+    )
+
+    if config.include_interactions:
+        for first_factor, second_factor in interaction_pairs[
+            :MAX_INTERACTION_PLOTS
+        ]:
+            if (
+                data[first_factor].nunique() > MAX_GRAPH_LEVELS
+                or data[second_factor].nunique() > MAX_GRAPH_LEVELS
+            ):
+                errors.append(
+                    f"{first_factor} × {second_factor} 교호작용도는 "
+                    "요인 수준이 너무 많아 생략했습니다."
+                )
+                continue
+
+            add_plot_safely(
+                plots,
+                errors,
+                f"교호작용도 — {first_factor} × {second_factor}",
+                lambda first=first_factor, second=second_factor: (
+                    interaction_plot(
+                        data,
+                        config,
+                        first,
+                        second,
+                    )
+                ),
+            )
+
+        if len(interaction_pairs) > MAX_INTERACTION_PLOTS:
+            errors.append(
+                f"교호작용도는 최대 {MAX_INTERACTION_PLOTS}개까지만 "
+                "생성했습니다."
+            )
+
+    return plots
+
+
+# ============================================================
+# 자동 결과 해석과 제한사항
+# ============================================================
+
+def interpret_results(
+    config: AnalysisConfig,
+    bundle: ModelBundle,
+    assumptions: AssumptionResults,
+    posthoc: dict[str, pd.DataFrame],
+    influence: pd.DataFrame,
+) -> list[str]:
+    """ANOVA 결과를 한글 문장으로 자동 요약한다."""
+    interpretations: list[str] = []
+    table = primary_anova_table(bundle)
+    residual_df = bundle.residual_df
+
+    interpretations.append(
+        f"종속변수 '{config.dependent}'에 대해 "
+        f"{', '.join(config.factors)}을 요인으로 하는 "
+        f"{config.analysis_type}을 수행했습니다."
+    )
+
+    if bundle.use_type3 and bundle.type3 is not None:
+        interpretations.append(
+            "교호작용을 포함한 불균형 자료이므로 자동 해석에는 "
+            "Sum 대비가 적용된 Type III ANOVA 결과를 우선 사용했습니다."
+        )
+    else:
+        interpretations.append(
+            "자동 해석에는 Type II ANOVA 결과를 사용했습니다."
+        )
+
+    significant_interactions = significant_interaction_terms(
+        table,
+        config.alpha,
+    )
+
+    for _, row in table.iterrows():
+        term = str(row["변동 요인"])
+
+        if term in {"잔차", "절편"}:
+            continue
+
+        numerator_df = safe_float(row["자유도(df)"])
+        f_statistic = safe_float(row["F 통계량"])
+        p_value = safe_float(row["p값"])
+        partial_eta = safe_float(
+            row["Partial eta squared"]
+        )
+
+        if not np.isfinite(p_value):
+            interpretations.append(
+                f"'{term}' 효과는 통계량을 계산할 수 없었습니다."
+            )
+            continue
+
+        if "×" in term:
+            effect_name = f"'{term}' 교호작용"
+        else:
+            effect_name = f"요인 '{term}'의 주효과"
+
+        significance_text = (
+            "통계적으로 유의하였다"
+            if p_value < config.alpha
+            else "통계적으로 유의한 차이가 확인되지 않았다"
+        )
+
+        interpretations.append(
+            f"{effect_name}는 {significance_text} "
+            f"(F({format_number(numerator_df, 0)}, "
+            f"{format_number(residual_df, 0)}) = "
+            f"{format_number(f_statistic, 3)}, "
+            f"{format_p(p_value)}, partial η² = "
+            f"{format_number(partial_eta, 4)}; "
+            f"참고적 효과크기: {effect_size_label(partial_eta)})."
+        )
+
+    if significant_interactions:
+        interpretations.append(
+            "유의한 교호작용이 확인되었습니다: "
+            + ", ".join(significant_interactions)
+            + ". 따라서 관련 주효과를 교호작용과 분리하여 "
+            "단독으로 해석하지 않는 것이 바람직합니다."
+        )
+
+    if (
+        np.isfinite(assumptions.shapiro_p)
+        and assumptions.shapiro_p < config.alpha
+    ):
+        interpretations.append(
+            "Shapiro–Wilk 검정에서 잔차 정규성 위반 가능성이 "
+            f"확인되었습니다({format_p(assumptions.shapiro_p)}). "
+            "Q-Q plot과 표본 크기를 함께 검토하십시오."
+        )
+    elif np.isfinite(assumptions.shapiro_p):
+        interpretations.append(
+            "Shapiro–Wilk 검정에서는 잔차 정규성 위반을 뒷받침하는 "
+            f"통계적 증거가 확인되지 않았습니다"
+            f"({format_p(assumptions.shapiro_p)})."
+        )
+
+    variance_p = (
+        assumptions.brown_p
+        if np.isfinite(assumptions.brown_p)
+        else assumptions.levene_p
+    )
+
+    if np.isfinite(variance_p) and variance_p < config.alpha:
+        interpretations.append(
+            "Brown–Forsythe 또는 Levene 검정에서 등분산성 위반 "
+            f"가능성이 확인되었습니다({format_p(variance_p)})."
+        )
+    elif np.isfinite(variance_p):
+        interpretations.append(
+            "Brown–Forsythe 또는 Levene 검정에서는 등분산성 위반을 "
+            f"뒷받침하는 증거가 확인되지 않았습니다"
+            f"({format_p(variance_p)})."
+        )
+
+    reviewed = int(influence["검토 필요"].sum()) if not influence.empty else 0
+    interpretations.append(
+        f"잔차·leverage·Cook's distance 참고 기준 중 하나 이상을 "
+        f"초과한 관측치는 {reviewed}개입니다. 이러한 행은 자동 삭제하지 "
+        "않았으며 원자료 및 연구 맥락을 함께 검토해야 합니다."
+    )
+
+    if posthoc:
+        significant_comparisons = 0
+
+        for table_item in posthoc.values():
+            if (
+                isinstance(table_item, pd.DataFrame)
+                and "유의 여부" in table_item.columns
+            ):
+                significant_comparisons += int(
+                    table_item["유의 여부"]
+                    .fillna(False)
+                    .astype(bool)
+                    .sum()
+                )
+
+        interpretations.append(
+            f"사후검정 표에서 보정 기준상 유의한 비교는 "
+            f"중복 표를 포함해 총 {significant_comparisons}건입니다. "
+            "Tukey/Games–Howell 표와 일반 쌍별 보정표가 같은 비교를 "
+            "각각 제시할 수 있으므로 개수를 독립 결과처럼 합산해서는 안 됩니다."
+        )
+
+    interpretations.append(
+        "통계적 유의성은 효과의 실무적 중요성과 동일하지 않습니다. "
+        "효과크기, 신뢰구간, 측정 정밀도 및 연구 목적을 함께 고려하십시오."
+    )
+
+    return interpretations
+
+
+def build_limitations(
+    config: AnalysisConfig,
+    audit: DataAudit,
+    bundle: ModelBundle,
+    assumptions: AssumptionResults,
+    simple_effects: pd.DataFrame,
+) -> list[str]:
+    """분석 제한사항 목록을 구성한다."""
+    limitations = [
+        "본 분석은 독립 관측을 전제로 합니다. 반복측정, 군집자료 또는 "
+        "대응표본에는 별도의 혼합모형이나 반복측정 ANOVA가 필요합니다.",
+        "ANOVA 결과는 관찰자료만으로 인과관계를 입증하지 않습니다.",
+        "p값은 효과의 크기나 실무적 중요성을 직접 나타내지 않습니다.",
+        "효과크기 기준은 일반적인 참고 기준일 뿐 연구 분야에 따라 "
+        "해석 기준이 달라질 수 있습니다.",
+        "Bartlett 검정은 비정규성에 민감하므로 Levene 및 "
+        "Brown–Forsythe 결과를 우선 참고해야 합니다.",
+        "Kruskal–Wallis 검정은 평균 차이 ANOVA와 동일한 가설을 "
+        "검정하는 것이 아니며 분포 형태가 다르면 해석에 주의해야 합니다.",
+    ]
+
+    if audit.excluded_rows:
+        limitations.append(
+            f"완전 사례 분석으로 {len(audit.excluded_rows)}행이 제외되어 "
+            "결측 발생 방식에 따라 편향이 생길 수 있습니다."
+        )
+
+    if bundle.residual_df < 5:
+        limitations.append(
+            f"잔차 자유도가 {bundle.residual_df:.0f}로 매우 작아 "
+            "검정력과 가정 검정의 안정성이 낮습니다."
+        )
+
+    if bundle.unbalanced:
+        limitations.append(
+            "요인 수준 조합별 표본 수가 동일하지 않은 불균형 자료입니다. "
+            "제곱합 유형과 대비 코딩에 따라 결과가 달라질 수 있습니다."
+        )
+
+    if (
+        np.isfinite(assumptions.shapiro_p)
+        and assumptions.shapiro_p < config.alpha
+    ):
+        limitations.append(
+            "잔차 정규성 위반 가능성이 있으므로 그래프와 강건·비모수 "
+            "참고 분석을 함께 검토해야 합니다."
+        )
+
+    if (
+        np.isfinite(assumptions.brown_p)
+        and assumptions.brown_p < config.alpha
+    ):
+        limitations.append(
+            "등분산성 위반 가능성이 있으므로 일반 ANOVA와 등분산 기반 "
+            "Tukey 결과를 단독으로 해석하지 않아야 합니다."
+        )
+
+    if not simple_effects.empty:
+        limitations.append(
+            "단순효과 표는 유의한 교호작용 이후 수행한 탐색적 "
+            "조건부 쌍별 Welch 검정입니다. 전체 연구가설에 맞춘 "
+            "사전 대비 분석을 대체하지 않습니다."
+        )
+
+    if config.interaction_mode == "full" and len(config.factors) >= 3:
+        limitations.append(
+            "전체 교호작용 모형의 고차 교호작용은 표본 수가 적을 때 "
+            "매우 불안정하고 해석이 어려울 수 있습니다."
+        )
+
+    return limitations
+
+
+# ============================================================
+# HTML 보고서
+# ============================================================
+
+def package_versions() -> pd.DataFrame:
+    """재현성 정보용 패키지 버전을 반환한다."""
+    try:
+        import openpyxl
+        openpyxl_version = openpyxl.__version__
+    except Exception:
+        openpyxl_version = "확인 불가"
+
+    rows = [
+        {"항목": "Python", "버전": sys.version.split()[0]},
+        {"항목": "운영체제", "버전": platform.platform()},
+        {"항목": "pandas", "버전": pd.__version__},
+        {"항목": "NumPy", "버전": np.__version__},
+        {"항목": "SciPy", "버전": scipy.__version__},
+        {"항목": "statsmodels", "버전": statsmodels.__version__},
+        {"항목": "Matplotlib", "버전": matplotlib.__version__},
+        {"항목": "seaborn", "버전": sns.__version__},
+        {"항목": "openpyxl", "버전": openpyxl_version},
+    ]
+    return pd.DataFrame(rows)
+
+
+def human_readable_formula(
+    formula: str,
+    reverse_map: dict[str, str],
+) -> str:
+    """내부 변수명을 원래 열 이름으로 바꾼 표시용 수식을 만든다."""
+    result = formula
+
+    for internal, original in sorted(
+        reverse_map.items(),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    ):
+        result = result.replace(
+            f"C({internal}, Sum)",
+            f"C({original}, Sum)",
+        )
+        result = result.replace(internal, original)
+
+    return result
+
+
+def generate_html_report(
+    results: AnalysisResults,
+    sheet_name: str,
+) -> Path:
+    """분석 결과를 A4 규격 HTML 보고서로 생성한다."""
+    generated_at = datetime.now().astimezone()
+    timestamp = generated_at.strftime("%Y-%m-%d_%H%M%S")
+    report_path = REPORT_DIR / f"anova_report_{timestamp}.html"
+
+    config = results.config
+    audit = results.audit
+    bundle = results.bundle
+
+    missing_table = pd.DataFrame(
+        {
+            "열 이름": list(audit.missing_by_column.keys()),
+            "결측값 수": list(audit.missing_by_column.values()),
+        }
+    )
+
+    audit_summary = pd.DataFrame(
+        [
+            {"항목": "원본 데이터 행 수", "값": audit.source_rows},
+            {"항목": "원본 데이터 열 수", "값": audit.source_columns},
+            {"항목": "중복 행 수", "값": audit.duplicate_rows},
+            {
+                "항목": "선택 열 결측 포함 행",
+                "값": audit.selected_missing_rows,
+            },
+            {
+                "항목": "종속변수 비수치 행",
+                "값": audit.invalid_numeric_rows,
+            },
+            {"항목": "무한대 포함 행", "값": audit.infinite_rows},
+            {"항목": "분석 전 행 수", "값": audit.before_rows},
+            {"항목": "최종 분석 행 수", "값": audit.after_rows},
+            {
+                "항목": "제외된 원본 Excel 행 수",
+                "값": len(audit.excluded_rows),
+            },
+        ]
+    )
+
+    factor_level_table = pd.DataFrame(
+        [
+            {"요인": factor, "수준 수": levels}
+            for factor, levels in audit.factor_levels.items()
+        ]
+    )
+
+    excluded_preview = (
+        ", ".join(map(str, audit.excluded_rows[:100]))
+        if audit.excluded_rows
+        else "없음"
+    )
+    if len(audit.excluded_rows) > 100:
+        excluded_preview += " …"
+
+    factor_statistics_html = "".join(
+        f"<h3>{html.escape(factor)} 수준별 기술통계</h3>"
+        + dataframe_to_html(table)
+        for factor, table in results.factor_stats.items()
+    )
+
+    type3_section = ""
+    if bundle.use_type3:
+        if bundle.type3 is not None:
+            type3_section = (
+                "<h3>Type III ANOVA — 불균형 교호작용 모형의 우선 해석표</h3>"
+                "<p class='note'>범주형 요인에는 Sum 대비를 적용했습니다.</p>"
+                + dataframe_to_html(bundle.type3)
+            )
+        else:
+            type3_section = (
+                "<h3>Type III ANOVA</h3>"
+                "<p class='warning'>Type III ANOVA 계산에 실패하여 "
+                "Type II 결과만 제공합니다.</p>"
+            )
+
+    posthoc_html = ""
+    if results.posthoc:
+        posthoc_html = "".join(
+            f"<h3>{html.escape(title)}</h3>"
+            + dataframe_to_html(table, max_rows=1000)
+            for title, table in results.posthoc.items()
+        )
+    else:
+        posthoc_html = (
+            "<p class='note'>사후검정이 비활성화되었거나, 유의한 3수준 "
+            "이상 주효과가 없어 실행하지 않았습니다.</p>"
+        )
+
+    plots_html = "".join(
+        graph_html(title, image)
+        for title, image in results.plots.items()
+    )
+    if not plots_html:
+        plots_html = (
+            "<p class='warning'>생성된 그래프가 없습니다.</p>"
+        )
+
+    influence_review = (
+        results.influence.loc[
+            results.influence["검토 필요"]
+        ].copy()
+        if not results.influence.empty
+        and "검토 필요" in results.influence.columns
+        else pd.DataFrame()
+    )
+
+    formula_display = human_readable_formula(
+        bundle.formula,
+        results.reverse_map,
+    )
+
+    primary_type = (
+        "Type III"
+        if bundle.use_type3 and bundle.type3 is not None
+        else "Type II"
+    )
+
+    robust_note = (
+        dataframe_to_html(results.robust_tests)
+        if not results.robust_tests.empty
+        else (
+            "<p class='note'>가정 위반에 따른 추가 분석이 필요하지 않았거나 "
+            "지원 범위에 해당하지 않았습니다.</p>"
+        )
+    )
+
+    simple_effects_html = (
+        dataframe_to_html(
+            results.simple_effects,
+            max_rows=MAX_SIMPLE_EFFECT_ROWS,
+        )
+        if not results.simple_effects.empty
+        else (
+            "<p class='note'>유의한 교호작용이 없거나 단순 비교를 "
+            "계산할 충분한 반복 관측이 없습니다.</p>"
+        )
+    )
+
+    css = """
+    @page {
+        size: A4;
+        margin: 15mm;
+    }
+
+    :root {
+        --navy: #17365d;
+        --blue: #2f5597;
+        --light-blue: #d9eaf7;
+        --border: #b8c5d1;
+        --warning: #fff3cd;
+        --danger: #f8d7da;
+        --note: #eef4f8;
+    }
+
+    * {
+        box-sizing: border-box;
+    }
+
+    body {
+        margin: 0;
+        color: #222;
+        background: #f2f4f7;
+        font-family:
+            "Malgun Gothic",
+            "Apple SD Gothic Neo",
+            "Noto Sans KR",
+            Arial,
+            sans-serif;
+        font-size: 10.5pt;
+        line-height: 1.65;
+    }
+
+    .page {
+        width: min(100%, 210mm);
+        margin: 18px auto;
+        padding: 16mm;
+        background: white;
+        box-shadow: 0 2px 12px rgba(0, 0, 0, 0.10);
+    }
+
+    h1 {
+        margin: 0 0 10px;
+        color: var(--navy);
+        font-size: 23pt;
+        border-bottom: 3px solid var(--blue);
+        padding-bottom: 10px;
+    }
+
+    h2 {
+        margin-top: 30px;
+        color: var(--navy);
+        font-size: 16pt;
+        border-bottom: 1px solid var(--border);
+        padding-bottom: 5px;
+        break-after: avoid;
+    }
+
+    h3 {
+        margin-top: 20px;
+        color: var(--blue);
+        font-size: 12.5pt;
+        break-after: avoid;
+    }
+
+    p, li {
+        orphans: 3;
+        widows: 3;
+    }
+
+    code {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        background: #f4f4f4;
+        padding: 2px 5px;
+        border-radius: 3px;
+    }
+
+    .metadata {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 7px 18px;
+        padding: 12px;
+        background: var(--note);
+        border: 1px solid var(--border);
+    }
+
+    .metadata div {
+        overflow-wrap: anywhere;
+    }
+
+    .table-wrapper {
+        width: 100%;
+        overflow-x: auto;
+        margin: 10px 0 18px;
+    }
+
+    table.data-table {
+        width: 100%;
+        min-width: 620px;
+        border-collapse: collapse;
+        font-size: 9pt;
+    }
+
+    table.data-table th {
+        padding: 7px 8px;
+        color: white;
+        background: var(--blue);
+        border: 1px solid #ffffff;
+        white-space: nowrap;
+        text-align: center;
+    }
+
+    table.data-table td {
+        padding: 6px 8px;
+        border: 1px solid var(--border);
+        vertical-align: top;
+        white-space: nowrap;
+    }
+
+    table.data-table tbody tr:nth-child(even) {
+        background: #f5f8fb;
+    }
+
+    .note, .warning, .danger {
+        padding: 9px 12px;
+        border-radius: 4px;
+    }
+
+    .note {
+        background: var(--note);
+        border-left: 4px solid var(--blue);
+    }
+
+    .warning {
+        background: var(--warning);
+        border-left: 4px solid #d39e00;
+    }
+
+    .danger {
+        background: var(--danger);
+        border-left: 4px solid #a71d2a;
+    }
+
+    .plot-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 16px;
+    }
+
+    .plot-card {
+        margin: 0;
+        padding: 8px;
+        border: 1px solid var(--border);
+        break-inside: avoid;
+    }
+
+    .plot-card figcaption {
+        margin-bottom: 8px;
+        color: var(--navy);
+        font-weight: bold;
+        text-align: center;
+    }
+
+    img {
+        display: block;
+        max-width: 100%;
+        height: auto;
+        margin: auto;
+    }
+
+    .formula {
+        padding: 10px;
+        border: 1px solid var(--border);
+        background: #f8f8f8;
+        overflow-wrap: anywhere;
+    }
+
+    .footer {
+        margin-top: 35px;
+        padding-top: 10px;
+        color: #666;
+        border-top: 1px solid var(--border);
+        font-size: 8.5pt;
+    }
+
+    @media (max-width: 850px) {
+        .page {
+            width: 100%;
+            margin: 0;
+            padding: 18px;
+            box-shadow: none;
+        }
+
+        .plot-grid, .metadata {
+            grid-template-columns: 1fr;
+        }
+    }
+
+    @media print {
+        body {
+            background: white;
+            font-size: 9.5pt;
+        }
+
+        .page {
+            width: auto;
+            margin: 0;
+            padding: 0;
+            box-shadow: none;
+        }
+
+        h2, h3, figure {
+            break-inside: avoid;
+        }
+
+        .table-wrapper {
+            overflow: visible;
+        }
+
+        table.data-table {
+            min-width: 0;
+            font-size: 7.5pt;
+        }
+
+        table.data-table th,
+        table.data-table td {
+            padding: 4px;
+            white-space: normal;
+            overflow-wrap: anywhere;
+        }
+
+        .plot-grid {
+            display: block;
+        }
+
+        .plot-card {
+            margin-bottom: 12px;
+        }
+
+        .plot-card img {
+            max-height: 230mm;
+            object-fit: contain;
+        }
+    }
+    """
+
+    document = f"""<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ANOVA 분석 보고서</title>
+<style>{css}</style>
+</head>
+<body>
+<main class="page">
+    <h1>ANOVA 분석 보고서</h1>
+
+    <div class="metadata">
+        <div><strong>분석 일시:</strong> {html.escape(generated_at.strftime("%Y-%m-%d %H:%M:%S %Z"))}</div>
+        <div><strong>입력 파일:</strong> {html.escape(DATA_FILE.name)}</div>
+        <div><strong>사용 시트:</strong> {html.escape(sheet_name)}</div>
+        <div><strong>프로그램:</strong> {html.escape(PROGRAM_NAME)} {html.escape(PROGRAM_VERSION)}</div>
+        <div><strong>Python:</strong> {html.escape(sys.version.split()[0])}</div>
+        <div><strong>분석 방법:</strong> {html.escape(config.analysis_type)}</div>
+        <div><strong>우선 해석표:</strong> {html.escape(primary_type)}</div>
+        <div><strong>유의수준:</strong> {config.alpha:.4g}</div>
+    </div>
+
+    <h2>① 분석 개요</h2>
+    <p>
+        종속변수 <strong>{html.escape(config.dependent)}</strong>에 대해
+        요인 <strong>{html.escape(", ".join(config.factors))}</strong>의
+        주효과와 설정된 교호작용을 일반선형모형 기반 ANOVA로 분석했습니다.
+    </p>
+    <ul>
+        <li>분석 유형: {html.escape(config.analysis_type)}</li>
+        <li>교호작용 구성: {html.escape(config.interaction_mode)}</li>
+        <li>최종 분석 표본 수: {audit.after_rows:,}</li>
+        <li>사후검정: {"실행" if config.run_posthoc else "실행하지 않음"}</li>
+        <li>다중검정 보정: {html.escape(correction_name(config.correction))}</li>
+    </ul>
+
+    <h2>② 데이터 품질 점검</h2>
+    <h3>품질 점검 요약</h3>
+    {dataframe_to_html(audit_summary)}
+
+    <h3>원본 열별 결측값</h3>
+    {dataframe_to_html(missing_table)}
+
+    <h3>열 유형</h3>
+    <p><strong>숫자형 열:</strong> {html.escape(", ".join(audit.numeric_columns) or "없음")}</p>
+    <p><strong>그 외 열:</strong> {html.escape(", ".join(audit.categorical_columns) or "없음")}</p>
+
+    <h3>요인별 수준 수</h3>
+    {dataframe_to_html(factor_level_table)}
+
+    <h3>관측된 요인 수준 조합별 표본 수</h3>
+    {dataframe_to_html(audit.group_sizes, max_rows=1000)}
+
+    <p>
+        <strong>제외된 원본 Excel 행:</strong>
+        {html.escape(excluded_preview)}
+    </p>
+
+    <h3>데이터 점검 경고</h3>
+    {list_to_html(audit.warnings, "warning")}
+
+    <h2>③ 기술통계</h2>
+    <h3>전체 기술통계</h3>
+    {dataframe_to_html(results.overall_stats)}
+
+    {factor_statistics_html}
+
+    <h3>요인 수준 조합별 기술통계</h3>
+    {dataframe_to_html(results.cell_stats, max_rows=1000)}
+
+    <h2>④ ANOVA 모형 및 분석표</h2>
+    <p class="formula">
+        <strong>표시용 모형 수식:</strong>
+        <code>{html.escape(formula_display)}</code>
+    </p>
+    <ul>
+        <li>설계행렬 계수: {bundle.rank}</li>
+        <li>설계행렬 열 수: {bundle.design_columns}</li>
+        <li>잔차 자유도: {bundle.residual_df:.4g}</li>
+        <li>불균형 자료: {"예" if bundle.unbalanced else "아니요"}</li>
+    </ul>
+
+    <h3>Type II ANOVA</h3>
+    {dataframe_to_html(bundle.type2)}
+
+    {type3_section}
+
+    <p class="note">
+        Type II는 다른 주효과를 고려한 각 효과의 기여를 평가합니다.
+        교호작용이 포함된 불균형 자료에서는 Sum 대비를 적용한 Type III
+        결과를 추가로 제시하고 자동 해석에 우선 사용했습니다.
+    </p>
+
+    <h2>⑤ 효과크기</h2>
+    <p>
+        효과크기는 ANOVA 표의 마지막 세 열에 제시했습니다.
+        Eta squared는 <code>SS_effect / SS_total</code>,
+        partial eta squared는
+        <code>SS_effect / (SS_effect + SS_error)</code>,
+        omega squared는
+        <code>(SS_effect - df_effect × MS_error) /
+        (SS_total + MS_error)</code>로 계산했습니다.
+    </p>
+    <p class="note">
+        partial η²의 일반적인 참고 기준은 약 0.01=작음,
+        0.06=중간, 0.14=큼입니다. 연구 분야에 따라 적절한 기준이
+        다르며, omega squared는 표본오차로 인해 음수가 될 수 있습니다.
+    </p>
+
+    <h2>⑥ 가정 검정</h2>
+    {dataframe_to_html(results.assumptions.table)}
+    {list_to_html(results.assumptions.notes, "note")}
+
+    <h3>가정 위반 시 보완 분석</h3>
+    {robust_note}
+
+    <p class="warning">
+        가정 검정의 비유의 결과는 가정이 완벽히 충족되었다는 증명이
+        아닙니다. 표본 수가 작으면 검정력이 부족하고, 표본 수가 매우 크면
+        사소한 이탈도 유의해질 수 있으므로 진단 그래프를 함께 검토하십시오.
+    </p>
+
+    <h2>⑦ 사후검정</h2>
+    {posthoc_html}
+
+    <h3>유의한 교호작용 이후 탐색적 단순 비교</h3>
+    {simple_effects_html}
+
+    <p class="warning">
+        유의한 교호작용이 있으면 관련 주효과를 단독으로 해석하지 마십시오.
+        보정된 p값을 원래 p값보다 우선하며, 단순 비교는 사전 계획된 대비를
+        대체하지 않습니다.
+    </p>
+
+    <h2>⑧ 그래프</h2>
+    <div class="plot-grid">
+        {plots_html}
+    </div>
+
+    <h2>⑨ 이상치 및 영향점</h2>
+    <p>
+        참고 기준은 |외적 스튜던트화 잔차| &gt; 2,
+        leverage &gt; 2p/n, Cook's distance &gt; 4/n입니다.
+        기준 초과는 자동 삭제 근거가 아니라 추가 검토 신호입니다.
+    </p>
+
+    <h3>기준 초과 관측치</h3>
+    {dataframe_to_html(influence_review, max_rows=1000)}
+
+    <h3>전체 영향점 진단표</h3>
+    {dataframe_to_html(results.influence, max_rows=2000)}
+
+    <h2>⑩ 자동 결과 해석</h2>
+    {list_to_html(results.interpretations)}
+
+    <h2>⑪ 분석 제한사항</h2>
+    {list_to_html(results.limitations, "warning")}
+
+    <h3>부분 실패 및 생략 정보</h3>
+    {list_to_html(results.errors, "warning")}
+
+    <h2>⑫ 재현성 정보</h2>
+    {dataframe_to_html(package_versions())}
+
+    <ul>
+        <li>입력 파일: {html.escape(str(DATA_FILE.name))}</li>
+        <li>사용 시트: {html.escape(sheet_name)}</li>
+        <li>유의수준: {config.alpha:.6g}</li>
+        <li>교호작용 모드: {html.escape(config.interaction_mode)}</li>
+        <li>사후검정 보정: {html.escape(config.correction)}</li>
+        <li>프로그램 기준 경로: 실행 파일이 위치한 폴더</li>
+        <li>로그 파일: report/anova_analysis.log</li>
+    </ul>
+
+    <p class="footer">
+        이 보고서는 자동 생성된 통계 분석 보조 자료입니다.
+        최종 결론은 연구 설계, 데이터 수집 과정, 표본의 대표성,
+        도메인 지식 및 통계 전문가의 검토를 함께 고려해야 합니다.
+    </p>
+</main>
+</body>
+</html>
+"""
+
+    try:
+        report_path.write_text(
+            document,
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        raise AnalysisError(
+            f"HTML 보고서를 저장하지 못했습니다: {exc}"
+        ) from exc
+
+    return report_path
+
+
+def open_report(path: Path) -> None:
+    """생성된 보고서를 기본 웹브라우저로 연다."""
+    try:
+        webbrowser.open_new_tab(path.resolve().as_uri())
+    except Exception as exc:
+        logging.warning("웹브라우저 자동 열기 실패: %s", exc)
+        print(
+            f"[알림] 보고서를 자동으로 열지 못했습니다.\n"
+            f"직접 여십시오: {path}"
+        )
+
+
+def write_emergency_report(
+    error_message: str,
+) -> Optional[Path]:
+    """주 분석 실패 시 최소 오류 HTML 보고서를 생성한다."""
+    try:
+        REPORT_DIR.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        path = REPORT_DIR / f"anova_error_{timestamp}.html"
+
+        content = f"""<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<title>ANOVA 분석 오류</title>
+<style>
+body {{
+    margin: 30px auto;
+    max-width: 900px;
+    padding: 20px;
+    font-family:
+        "Malgun Gothic",
+        "Apple SD Gothic Neo",
+        "Noto Sans KR",
+        Arial,
+        sans-serif;
+    line-height: 1.7;
+}}
+.error {{
+    padding: 15px;
+    background: #f8d7da;
+    border-left: 5px solid #a71d2a;
+    white-space: pre-wrap;
+}}
+</style>
+</head>
+<body>
+<h1>ANOVA 분석 오류</h1>
+<p class="error">{html.escape(error_message)}</p>
+<p>상세 traceback은 <code>report/anova_analysis.log</code>를 확인하십시오.</p>
+</body>
+</html>
+"""
+        path.write_text(content, encoding="utf-8")
+        return path
+    except Exception:
+        return None
+
+
+# ============================================================
+# 메인 실행
+# ============================================================
+
+def main() -> None:
+    """전체 ANOVA 분석 절차를 실행한다."""
+    setup_logging()
+    errors: list[str] = []
+
+    try:
+        print_step("data.xlsx를 불러오는 중")
+        raw_data, sheet_name = load_data(DATA_FILE)
+        audit = make_initial_audit(raw_data)
+
+        print_step("분석 변수를 설정하는 중")
+        config = get_analysis_config(raw_data, audit)
+
+        print("\n[분석 설정]")
+        print(f"  종속변수: {config.dependent}")
+        print(f"  요인: {', '.join(config.factors)}")
+        print(f"  분석 유형: {config.analysis_type}")
+        print(f"  교호작용 모드: {config.interaction_mode}")
+        print(f"  유의수준: {config.alpha}")
+
+        print_step("데이터를 검증하고 완전 사례 분석 데이터를 준비하는 중")
+        prepared_data = prepare_analysis_data(
+            raw_data,
+            config,
+            audit,
+        )
+
+        print_step("안전한 내부 열 이름을 구성하는 중")
+        internal_data, column_map, reverse_map = (
+            make_safe_internal_data(
+                prepared_data,
+                config,
+            )
+        )
+
+        print_step("기술통계를 계산하는 중")
+        overall_stats, factor_stats, cell_stats = (
+            calculate_descriptive_statistics(
+                prepared_data,
+                config,
+            )
+        )
+
+        print_step("ANOVA 모형을 적합하는 중")
+        bundle = fit_anova_model(
+            internal_data=internal_data,
+            prepared_data=prepared_data,
+            config=config,
+            column_map=column_map,
+            reverse_map=reverse_map,
+        )
+
+        if bundle.residual_df < 5:
+            audit.warnings.append(
+                f"잔차 자유도가 {bundle.residual_df:.0f}로 5 미만입니다. "
+                "추론 결과가 매우 불안정할 수 있습니다."
+            )
+
+        if bundle.use_type3 and bundle.type3 is None:
+            errors.append(
+                "불균형 교호작용 모형의 Type III ANOVA 계산에 실패하여 "
+                "Type II 결과만 제공합니다."
+            )
+
+        print_step("ANOVA 가정을 검정하는 중")
+        assumptions = test_assumptions(
+            prepared_data,
+            config,
+            bundle.model,
+        )
+
+        print_step("가정 위반 시 보완 분석을 수행하는 중")
+        try:
+            robust_tests = run_robust_analysis(
+                config,
+                assumptions,
+            )
+        except Exception as exc:
+            logging.exception("보완 분석 실패")
+            errors.append(f"보완 분석 실패: {exc}")
+            robust_tests = pd.DataFrame()
+
+        primary_table = primary_anova_table(bundle)
+
+        print_step("사후검정을 수행하는 중")
+        try:
+            posthoc = run_posthoc_tests(
+                prepared_data,
+                config,
+                primary_table,
+                assumptions,
+            )
+        except Exception as exc:
+            logging.exception("사후검정 전체 실패")
+            errors.append(f"사후검정 실패: {exc}")
+            posthoc = {}
+
+        print_step("유의한 교호작용의 단순 비교를 계산하는 중")
+        try:
+            simple_effects = run_simple_effects(
+                prepared_data,
+                config,
+                primary_table,
+            )
+        except Exception as exc:
+            logging.exception("단순효과 계산 실패")
+            errors.append(f"단순효과 계산 실패: {exc}")
+            simple_effects = pd.DataFrame()
+
+        print_step("이상치 및 영향점을 계산하는 중")
+        try:
+            influence = calculate_influence(
+                prepared_data,
+                config,
+                bundle.model,
+            )
+        except Exception as exc:
+            logging.exception("영향점 진단 실패")
+            errors.append(f"영향점 진단 실패: {exc}")
+            influence = pd.DataFrame()
+
+        print_step("그래프를 생성하는 중")
+        plots = create_plots(
+            prepared_data,
+            config,
+            bundle.model,
+            errors,
+        )
+
+        print_step("자동 결과 해석을 작성하는 중")
+        interpretations = interpret_results(
+            config,
+            bundle,
+            assumptions,
+            posthoc,
+            influence,
+        )
+
+        limitations = build_limitations(
+            config,
+            audit,
+            bundle,
+            assumptions,
+            simple_effects,
+        )
+
+        results = AnalysisResults(
+            config=config,
+            audit=audit,
+            data=prepared_data,
+            internal_data=internal_data,
+            column_map=column_map,
+            reverse_map=reverse_map,
+            overall_stats=overall_stats,
+            factor_stats=factor_stats,
+            cell_stats=cell_stats,
+            bundle=bundle,
+            assumptions=assumptions,
+            robust_tests=robust_tests,
+            posthoc=posthoc,
+            simple_effects=simple_effects,
+            influence=influence,
+            plots=plots,
+            interpretations=interpretations,
+            limitations=limitations,
+            errors=errors,
+        )
+
+        print_step("HTML 보고서를 생성하는 중")
+        report_path = generate_html_report(
+            results,
+            sheet_name,
+        )
+
+        logging.info("분석 완료: %s", report_path)
+        print("\n" + "=" * 70)
+        print("[완료] ANOVA 분석이 완료되었습니다.")
+        print(f"[보고서] {report_path}")
+        print(f"[로그] {LOG_FILE}")
+        print("=" * 70)
+
+        if config.auto_open:
+            open_report(report_path)
+
+    except AnalysisError as exc:
+        message = str(exc)
+        logging.error("분석 오류: %s", message)
+        logging.debug(traceback.format_exc())
+
+        print("\n[분석 오류]")
+        print(message)
+
+        emergency_path = write_emergency_report(message)
+        if emergency_path is not None:
+            print(f"[오류 보고서] {emergency_path}")
+
+        raise SystemExit(1) from exc
+
+    except KeyboardInterrupt:
+        logging.warning("사용자가 실행을 중단함")
+        print("\n[중단] 사용자가 분석을 중단했습니다.")
+        raise SystemExit(130)
+
+    except Exception as exc:
+        message = (
+            "예상하지 못한 오류가 발생했습니다.\n"
+            f"{type(exc).__name__}: {exc}\n"
+            "상세 내용은 report/anova_analysis.log를 확인하십시오."
+        )
+
+        logging.exception("예상하지 못한 오류")
+        print("\n[예상하지 못한 오류]")
+        print(message)
+
+        emergency_path = write_emergency_report(message)
+        if emergency_path is not None:
+            print(f"[오류 보고서] {emergency_path}")
+
+        raise SystemExit(1) from exc
+
+    finally:
+        try:
+            plt.close("all")
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()

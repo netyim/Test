@@ -1,0 +1,541 @@
+# -*- coding: utf-8 -*-
+import os
+import sys
+import subprocess
+
+# ---------------------------------------------------------
+# 0. 필수 패키지 자동 설치 로직 추가
+# ---------------------------------------------------------
+def install_and_import():
+    required_packages = {
+        "pandas": "pandas",
+        "numpy": "numpy",
+        "scipy": "scipy",
+        "statsmodels": "statsmodels",
+        "matplotlib": "matplotlib",
+        "jinja2": "jinja2",
+        "openpyxl": "openpyxl",
+        "scikit-posthocs": "scikit_posthocs" # 설치명과 임포트명이 다른 경우 매핑
+    }
+    
+    for install_name, import_name in required_packages.items():
+        try:
+            __import__(import_name)
+        except ImportError:
+            print(f"[{install_name}] 패키지가 없습니다. 자동 설치를 시작합니다...")
+            subprocess.check_call([sys.executable, "-m", "pip", "install", install_name])
+            print(f"[{install_name}] 설치 완료.\n")
+
+# 코드 실행 시 패키지 점검 먼저 수행
+install_and_import()
+
+import glob
+import math
+import base64
+import warnings
+from io import BytesIO
+from datetime import datetime
+from pathlib import Path
+import webbrowser
+
+import pandas as pd
+import numpy as np
+import scipy.stats as stats
+import statsmodels.api as sm
+from statsmodels.stats.multicomp import pairwise_tukeyhsd
+import scikit_posthocs as sp
+import matplotlib.pyplot as plt
+import matplotlib
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+# 불필요한 경고 메시지 숨김
+warnings.filterwarnings('ignore')
+
+# 한글 폰트 및 마이너스 폰트 깨짐 방지
+plt.rcParams['font.family'] = 'Malgun Gothic'
+plt.rcParams['axes.unicode_minus'] = False
+matplotlib.use('Agg') # GUI 에러 방지용 백엔드
+
+BASE_DIR = Path(__file__).parent
+REPORT_DIR = BASE_DIR / 'report'
+REPORT_DIR.mkdir(exist_ok=True)
+
+# ---------------------------------------------------------
+# 1. Tkinter 기반 분석 설정 UI
+# ---------------------------------------------------------
+class OnewayUI:
+    def __init__(self, columns):
+        self.columns = columns
+        self.selected_cols = []
+        self.opt_goal = None
+        
+        self.root = tk.Tk()
+        self.root.title("One-way ANOVA (Wide Format) 분석 설정")
+        self.root.geometry("450x450")
+        
+        style = ttk.Style()
+        style.theme_use('clam')
+        
+        ttk.Label(self.root, text="비교할 조건(컬럼)과 최적화 기준을 선택하세요.", font=('Malgun Gothic', 11, 'bold')).pack(pady=10)
+        
+        # 최적화 기준 선택 프레임
+        goal_frame = ttk.Frame(self.root)
+        goal_frame.pack(fill='x', padx=20, pady=5)
+        ttk.Label(goal_frame, text="최적조건 선정 기준:", font=('Malgun Gothic', 10, 'bold')).pack(side='left')
+        
+        self.goal_var = tk.StringVar(value='망대특성(값이 클수록 좋음)')
+        goal_cb = ttk.Combobox(goal_frame, textvariable=self.goal_var, 
+                               values=['망대특성(값이 클수록 좋음)', '망소특성(값이 작을수록 좋음)'], 
+                               state='readonly', width=25)
+        goal_cb.pack(side='right', padx=10)
+        
+        # 그룹(컬럼) 선택 프레임
+        x_frame = ttk.Frame(self.root)
+        x_frame.pack(fill='both', expand=True, padx=20, pady=5)
+        ttk.Label(x_frame, text="비교 조건 (2개 이상 체크):", font=('Malgun Gothic', 10, 'bold')).pack(anchor='w')
+        
+        # 체크박스 리스트용 캔버스/스크롤
+        canvas = tk.Canvas(x_frame)
+        scrollbar = ttk.Scrollbar(x_frame, orient="vertical", command=canvas.yview)
+        self.check_frame = ttk.Frame(canvas)
+        
+        self.check_frame.bind(
+            "<Configure>",
+            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
+        )
+        canvas.create_window((0, 0), window=self.check_frame, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        
+        self.check_vars = {}
+        for col in self.columns:
+            var = tk.BooleanVar(value=False)
+            chk = ttk.Checkbutton(self.check_frame, text=col, variable=var)
+            chk.pack(anchor='w', pady=2)
+            self.check_vars[col] = var
+            
+        ttk.Button(self.root, text="분석 시작", command=self.submit).pack(pady=15)
+        
+    def submit(self):
+        self.selected_cols = [col for col, var in self.check_vars.items() if var.get()]
+        goal_text = self.goal_var.get()
+        self.opt_goal = '망대' if '망대' in goal_text else '망소'
+        
+        if len(self.selected_cols) < 2:
+            messagebox.showwarning("입력 오류", "비교를 위해 최소 2개 이상의 조건을 선택해 주세요.")
+            return
+            
+        self.root.destroy()
+        
+    def get_selections(self):
+        self.root.mainloop()
+        return self.selected_cols, self.opt_goal
+
+# ---------------------------------------------------------
+# 2. 유틸리티 함수
+# ---------------------------------------------------------
+def format_p(val):
+    if pd.isna(val): return "-"
+    if val < 0.001: return "< 0.001"
+    return f"{val:.3f}"
+
+def format_stat(val):
+    if pd.isna(val): return "-"
+    return f"{val:.2f}"
+
+def fig_to_base64(fig):
+    buf = BytesIO()
+    fig.tight_layout()
+    fig.savefig(buf, format='png', dpi=150)
+    plt.close(fig)
+    return base64.b64encode(buf.getvalue()).decode('utf-8')
+
+# ---------------------------------------------------------
+# 3. 통계 분석 코어 클래스 (가정검정 및 모수/비모수 자동전환)
+# ---------------------------------------------------------
+class OnewayAnalyzer:
+    def __init__(self, df, selected_cols, opt_goal):
+        self.raw_df = df
+        self.selected_cols = selected_cols
+        self.opt_goal = opt_goal
+        
+        # 각 컬럼별 결측치 제거 후 유효 데이터 딕셔너리 및 Long Format 생성
+        self.groups_data = {}
+        long_data = []
+        for col in selected_cols:
+            valid_series = df[col].dropna()
+            self.groups_data[col] = valid_series.values
+            for v in valid_series:
+                long_data.append({'Condition': col, 'Value': v})
+                
+        self.df_long = pd.DataFrame(long_data)
+        
+        # 기초 통계량 계산
+        self.desc_stats = self.df_long.groupby('Condition')['Value'].agg(['count', 'mean', 'median', 'std']).reset_index()
+        self.desc_stats.columns = ['조건 (Condition)', 'N', '평균 (Mean)', '중앙값 (Median)', '표준편차 (Std)']
+        
+        self.assumptions = {}
+        self.is_parametric = False
+        self.main_result = {}
+        self.posthoc_df = None
+        self.optimal_conditions = []
+        self.plot_base64 = None
+
+    def check_assumptions(self):
+        normality_passed = True
+        
+        # 1. 정규성 검정 (Shapiro-Wilk)
+        for col, data in self.groups_data.items():
+            if len(data) >= 3:
+                stat, p_val = stats.shapiro(data)
+                res_text = '만족' if p_val >= 0.05 else '위배'
+                if p_val < 0.05: normality_passed = False
+            else:
+                stat, p_val, res_text = np.nan, np.nan, '데이터 부족(<3)'
+                normality_passed = False
+                
+            self.assumptions[f'정규성 (Shapiro) - {col}'] = {'Stat': stat, 'P-Value': p_val, 'Result': res_text}
+            
+        # 2. 등분산성 검정 (Levene)
+        data_list = list(self.groups_data.values())
+        if len(data_list) >= 2:
+            stat, p_val = stats.levene(*data_list, center='median')
+            res_text = '만족' if p_val >= 0.05 else '위배'
+            self.assumptions["등분산성 (Levene's)"] = {'Stat': stat, 'P-Value': p_val, 'Result': res_text}
+        else:
+            p_val = 0
+            
+        homogeneity_passed = (p_val >= 0.05)
+        
+        # 모수/비모수 판별
+        self.is_parametric = (normality_passed and homogeneity_passed)
+
+    def run_analysis(self):
+        data_list = [self.groups_data[col] for col in self.selected_cols]
+        
+        # 1. 메인 분석
+        if self.is_parametric:
+            stat, p_val = stats.f_oneway(*data_list)
+            self.main_result = {
+                'Test': 'One-way ANOVA',
+                'Stat': stat,
+                'P-Value': p_val,
+                'Result': '유의차 있음' if p_val < 0.05 else '유의차 없음'
+            }
+        else:
+            stat, p_val = stats.kruskal(*data_list)
+            self.main_result = {
+                'Test': 'Kruskal-Wallis (비모수)',
+                'Stat': stat,
+                'P-Value': p_val,
+                'Result': '유의차 있음' if p_val < 0.05 else '유의차 없음'
+            }
+            
+        # 2. 사후 검정 (유의차가 있는 경우만)
+        if p_val < 0.05:
+            if self.is_parametric:
+                # Tukey HSD
+                mc = pairwise_tukeyhsd(endog=self.df_long['Value'], groups=self.df_long['Condition'], alpha=0.05)
+                res_data = pd.DataFrame(data=mc._results_table.data[1:], columns=mc._results_table.data[0])
+                res_data['P-Value'] = res_data['p-adj']
+                self.posthoc_df = res_data[['group1', 'group2', 'meandiff', 'P-Value', 'reject']]
+            else:
+                # Dunn's Test (Bonferroni correction)
+                dunn_res = sp.posthoc_dunn(self.df_long, val_col='Value', group_col='Condition', p_adjust='bonferroni')
+                
+                # Pairwise 형태로 변환
+                pairs = []
+                cols = dunn_res.columns
+                for i in range(len(cols)):
+                    for j in range(i+1, len(cols)):
+                        g1, g2 = cols[i], cols[j]
+                        p_adj = dunn_res.loc[g1, g2]
+                        pairs.append({
+                            'group1': g1, 'group2': g2, 
+                            'P-Value': p_adj, 
+                            'reject': p_adj < 0.05
+                        })
+                self.posthoc_df = pd.DataFrame(pairs)
+                
+        # 3. 최적 조건 선정 로직
+        self.find_optimal_conditions(p_val)
+
+    def find_optimal_conditions(self, main_p_val):
+        if main_p_val >= 0.05 or self.posthoc_df is None:
+            self.optimal_conditions = []
+            return
+            
+        # 기준 통계량: 모수는 평균, 비모수는 중앙값
+        stat_col = '평균 (Mean)' if self.is_parametric else '중앙값 (Median)'
+        
+        if self.opt_goal == '망대':
+            best_row = self.desc_stats.loc[self.desc_stats[stat_col].idxmax()]
+        else:
+            best_row = self.desc_stats.loc[self.desc_stats[stat_col].idxmin()]
+            
+        best_group = best_row['조건 (Condition)']
+        optimal_groups = [best_group]
+        
+        # 최고 그룹과 사후검정에서 유의미한 차이가 없는(p >= 0.05) 그룹 찾기
+        for _, row in self.posthoc_df.iterrows():
+            g1, g2, reject = row['group1'], row['group2'], row['reject']
+            if best_group in (g1, g2) and not reject:
+                other_group = g2 if g1 == best_group else g1
+                optimal_groups.append(other_group)
+                
+        self.optimal_conditions = optimal_groups
+
+    def generate_plot(self):
+        fig, ax = plt.subplots(figsize=(8, 5))
+        
+        # 블루 테마 박스 플롯
+        box = ax.boxplot([self.groups_data[c] for c in self.selected_cols], 
+                         labels=self.selected_cols, patch_artist=True, showmeans=True,
+                         meanprops={"marker":"D","markerfacecolor":"red", "markeredgecolor":"red"})
+        
+        for patch in box['boxes']:
+            patch.set_facecolor('#DBEAFE')
+            patch.set_edgecolor('#1E3A8A')
+            patch.set_linewidth(1.5)
+            
+        for median in box['medians']:
+            median.set(color='#1E3A8A', linewidth=2)
+            
+        ax.set_title("조건별 데이터 분포 시각화 (Box Plot)", fontsize=12, pad=15)
+        ax.set_ylabel("측정값 (Value)")
+        ax.grid(axis='y', linestyle='--', alpha=0.7)
+        
+        self.plot_base64 = fig_to_base64(fig)
+
+
+# ---------------------------------------------------------
+# 4. HTML 보고서 생성 엔진
+# ---------------------------------------------------------
+def generate_html_report(analyzer):
+    html_template = """
+    <!DOCTYPE html>
+    <html lang="ko">
+    <head>
+        <meta charset="UTF-8">
+        <title>통계 분석 보고서 (One-way)</title>
+        <style>
+            body { font-family: 'Malgun Gothic', sans-serif; background-color: #f8fafc; margin: 0; padding: 20px; }
+            .container { max-width: 210mm; margin: 0 auto; background-color: white; padding: 30px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); border-top: 6px solid #1E3A8A; }
+            h1 { font-size: 16pt; color: #1E3A8A; border-bottom: 2px solid #DBEAFE; padding-bottom: 10px; margin-bottom: 25px; }
+            h2 { font-size: 13pt; color: #1E40AF; margin-top: 35px; border-left: 4px solid #3B82F6; padding-left: 12px; }
+            h3 { font-size: 11pt; color: #2563EB; margin-top: 20px; }
+            p, div, li { font-size: 10.5pt; line-height: 1.6; color: #334155; }
+            
+            .alert-box { background-color: #EFF6FF; border: 1px solid #BFDBFE; color: #1E40AF; padding: 15px; border-radius: 6px; margin-bottom: 20px; font-weight: bold; }
+            .optimal-box { background-color: #F0FDF4; border: 1px solid #BBF7D0; color: #166534; padding: 15px; border-radius: 6px; margin-top: 15px; font-weight: bold; text-align: center; font-size: 12pt; }
+            
+            .table-container { width: 100%; overflow-x: auto; margin-bottom: 20px; }
+            table { width: 100%; border-collapse: collapse; margin: auto; }
+            th, td { border: 1px solid #E2E8F0; padding: 10px 15px; text-align: center; }
+            th { background-color: #DBEAFE; color: #1E3A8A; font-weight: bold; }
+            tr:nth-child(even) { background-color: #F8FAFC; }
+            
+            .img-container { text-align: center; margin: 25px 0; }
+            img { max-width: 95%; height: auto; border: 1px solid #E2E8F0; border-radius: 8px; }
+        </style>
+    </head>
+    <body>
+        <div class="container">
+            <h1>비교조건 유의성 검증 및 최적조건 분석 보고서</h1>
+            
+            <div class="alert-box">
+                {% if is_parametric %}
+                    ✔ 정규성 및 등분산성 가정을 모두 만족하여 <b>모수 검정 (One-way ANOVA)</b>을 수행했습니다.
+                {% else %}
+                    ⚠ 통계적 가정을 위배하여 <b>비모수 검정 (Kruskal-Wallis Test)</b>으로 자동 전환되어 수행되었습니다.
+                {% endif %}
+            </div>
+
+            <h2>1. 기초 통계량 요약</h2>
+            <div class="table-container">
+                <table>
+                    <tr>
+                        {% for col in desc.columns %}
+                        <th>{{ col }}</th>
+                        {% endfor %}
+                    </tr>
+                    {% for _, row in desc.iterrows() %}
+                    <tr>
+                        <td>{{ row['조건 (Condition)'] }}</td>
+                        <td>{{ row['N'] }}</td>
+                        <td>{{ format_stat(row['평균 (Mean)']) }}</td>
+                        <td>{{ format_stat(row['중앙값 (Median)']) }}</td>
+                        <td>{{ format_stat(row['표준편차 (Std)']) }}</td>
+                    </tr>
+                    {% endfor %}
+                </table>
+            </div>
+
+            <h2>2. 통계적 가정 검정 결과</h2>
+            <div class="table-container">
+                <table>
+                    <tr>
+                        <th>검정 항목</th>
+                        <th>통계량 (Statistic)</th>
+                        <th>P-Value</th>
+                        <th>판정 결과</th>
+                    </tr>
+                    {% for key, val in assumptions.items() %}
+                    <tr>
+                        <td>{{ key }}</td>
+                        <td>{{ format_stat(val['Stat']) }}</td>
+                        <td>{{ format_p(val['P-Value']) }}</td>
+                        <td style="font-weight: bold; color: {{ '#15803d' if '만족' in val['Result'] else '#b91c1c' }};">
+                            {{ val['Result'] }}
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </table>
+            </div>
+
+            <h2>3. 메인 분석 결과 ({{ main_res['Test'] }})</h2>
+            <div class="table-container">
+                <table>
+                    <tr>
+                        <th>분석 방법</th>
+                        <th>통계량 (F/H)</th>
+                        <th>P-Value</th>
+                        <th>종합 판정</th>
+                    </tr>
+                    <tr>
+                        <td>{{ main_res['Test'] }}</td>
+                        <td>{{ format_stat(main_res['Stat']) }}</td>
+                        <td style="font-weight: bold; color: {{ '#b91c1c' if main_res['P-Value'] < 0.05 else '#333' }};">
+                            {{ format_p(main_res['P-Value']) }}
+                        </td>
+                        <td style="font-weight: bold;">{{ main_res['Result'] }}</td>
+                    </tr>
+                </table>
+            </div>
+            
+            {% if posthoc is not none %}
+            <h2>4. 사후 검정 결과 (Post-hoc Analysis)</h2>
+            <div class="table-container">
+                <table>
+                    <tr>
+                        <th>그룹 1</th>
+                        <th>그룹 2</th>
+                        <th>P-Value (Adj)</th>
+                        <th>유의차 여부</th>
+                    </tr>
+                    {% for _, row in posthoc.iterrows() %}
+                    <tr>
+                        <td>{{ row['group1'] }}</td>
+                        <td>{{ row['group2'] }}</td>
+                        <td>{{ format_p(row['P-Value']) }}</td>
+                        <td style="font-weight: bold; color: {{ '#b91c1c' if row['reject'] else '#15803d' }};">
+                            {{ "차이 있음" if row['reject'] else "차이 없음" }}
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </table>
+            </div>
+            {% endif %}
+
+            <h2>5. 최종 최적 조건 도출</h2>
+            {% if opt_groups|length > 0 %}
+                <p>사용자 설정 최적화 기준: <b>{{ opt_goal }}특성</b></p>
+                <p>사후 검정 결과, 통계적으로 유의미한 최고 성능을 보이며 서로 간에 차이가 없는 최적 조건군은 다음과 같습니다.</p>
+                <div class="optimal-box">
+                    🏆 최적 조건군: [ {{ opt_groups | join(', ') }} ]
+                </div>
+            {% else %}
+                <p>메인 분석 결과, 통계적으로 그룹 간 유의미한 차이가 확인되지 않았습니다.</p>
+                <div class="optimal-box" style="background-color: #F8FAFC; border-color: #CBD5E1; color: #475569;">
+                    최적 조건을 특정할 수 없음 (조건 간 유의차 없음)
+                </div>
+            {% endif %}
+
+            <h2>6. 데이터 분포 시각화 (Box Plot)</h2>
+            <p>※ 마름모(◆) 기호는 각 그룹의 평균을 나타냅니다.</p>
+            <div class="img-container">
+                <img src="data:image/png;base64,{{ plot_img }}" alt="Box Plot">
+            </div>
+            
+        </div>
+    </body>
+    </html>
+    """
+    
+    from jinja2 import Template
+    template = Template(html_template)
+    
+    html_content = template.render(
+        date=datetime.now().strftime("%Y-%m-%d %H:%M"),
+        is_parametric=analyzer.is_parametric,
+        desc=analyzer.desc_stats,
+        assumptions=analyzer.assumptions,
+        main_res=analyzer.main_result,
+        posthoc=analyzer.posthoc_df,
+        opt_goal=analyzer.opt_goal,
+        opt_groups=analyzer.optimal_conditions,
+        plot_img=analyzer.plot_base64,
+        format_stat=format_stat,
+        format_p=format_p
+    )
+    
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H%M")
+    filename = REPORT_DIR / f"oneway_report_{timestamp}.html"
+    
+    with open(filename, 'w', encoding='utf-8') as f:
+        f.write(html_content)
+        
+    return filename
+
+# ---------------------------------------------------------
+# 5. 메인 실행 블록
+# ---------------------------------------------------------
+def main():
+    print("조건별 비교 분석(One-way) 프로그램을 시작합니다...")
+    
+    # 1. 데이터 로드 (현재 폴더에서 첫 번째 엑셀 파일 찾기)
+    excel_files = glob.glob(str(BASE_DIR / "*.xlsx"))
+    if not excel_files:
+        print("데이터 파일(.xlsx)을 찾을 수 없습니다. 프로그램을 종료합니다.")
+        sys.exit(1)
+        
+    data_path = excel_files[0]
+    print(f"데이터 파일 로드: {Path(data_path).name}")
+    try:
+        df = pd.read_excel(data_path)
+    except Exception as e:
+        print(f"엑셀 파일 읽기 실패: {e}")
+        sys.exit(1)
+        
+    # 2. Tkinter UI 호출
+    ui = OnewayUI(df.columns.tolist())
+    selected_cols, opt_goal = ui.get_selections()
+    
+    if len(selected_cols) < 2:
+        print("분석 조건이 정상적으로 설정되지 않아 종료합니다.")
+        sys.exit(0)
+        
+    # 3. 분석 수행
+    print("데이터 전처리 및 기초 통계량 계산 중...")
+    analyzer = OnewayAnalyzer(df, selected_cols, opt_goal)
+    
+    print("통계적 가정 검정 (정규성, 등분산성) 수행 중...")
+    analyzer.check_assumptions()
+    
+    print("메인 분석 및 사후 검정 수행 중...")
+    analyzer.run_analysis()
+    
+    print("그래프 시각화 및 HTML 보고서 생성 중...")
+    analyzer.generate_plot()
+    report_file = generate_html_report(analyzer)
+    
+    print(f"분석 완료! 보고서가 자동 실행됩니다: {report_file}")
+    
+    # 4. 웹 브라우저 자동 오픈
+    webbrowser.open(f'file://{report_file.resolve()}')
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,617 @@
+# -*- coding: utf-8 -*-
+"""
+====================================================================
+ One-way ANOVA 분석 및 최적조건 선정 + HTML 자동 보고서 생성 스크립트
+====================================================================
+
+[사용 방법]
+1. 이 스크립트(anova_optimal_report.py)와 분석할 엑셀 파일(.xlsx)을
+   같은 폴더에 넣습니다.
+2. 엑셀 파일은 "wide format"이어야 합니다.
+   (열 제목 = 조건명, 각 행 = 해당 조건의 반복 측정값)
+3. 아래 [사용자 설정] 구역의 값을 상황에 맞게 수정합니다.
+4. 스크립트를 실행하면 결과가 HTML 보고서로 생성되고,
+   기본 웹브라우저로 자동 열립니다.
+
+[필요 라이브러리 설치 안내]
+아래 명령어를 명령 프롬프트(cmd) 또는 터미널에서 실행하여 설치하십시오.
+
+    pip install pandas numpy scipy statsmodels matplotlib seaborn pingouin openpyxl
+
+====================================================================
+"""
+
+import os
+import glob
+import warnings
+import webbrowser
+from datetime import datetime
+
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")  # GUI 없는 환경에서도 그래프 저장이 가능하도록 설정
+import matplotlib.pyplot as plt
+import matplotlib.font_manager as fm
+import seaborn as sns
+
+from scipy import stats
+import statsmodels.api as sm
+import statsmodels.formula.api as smf
+from statsmodels.stats.multicomp import pairwise_tukeyhsd
+
+try:
+    import pingouin as pg
+    PINGOUIN_AVAILABLE = True
+except ImportError:
+    PINGOUIN_AVAILABLE = False
+    print("[안내] pingouin 라이브러리가 설치되어 있지 않아 Welch's ANOVA 및 "
+          "Games-Howell 사후검정 기능이 제한됩니다. 'pip install pingouin' 설치를 권장합니다.")
+
+warnings.filterwarnings("ignore")
+
+# ====================================================================
+# [사용자 설정] - 분석 목적에 맞게 아래 값을 수정하십시오.
+# ====================================================================
+
+# 1) 분석할 엑셀 파일명 (같은 폴더에 위치, 상대경로)
+#    None으로 두면 폴더 내 첫 번째 .xlsx 파일을 자동으로 찾습니다.
+EXCEL_FILE_NAME = None          # 예: "실험데이터.xlsx"
+
+# 2) 분석할 시트명 (None이면 첫 번째 시트를 사용)
+SHEET_NAME = None
+
+# 3) 반응변수(측정값) 이름 - 보고서 및 그래프 축 이름에 사용됩니다.
+RESPONSE_NAME = "측정값"
+
+# 4) 목표 방향 설정: "MAX"(최대화) / "MIN"(최소화) / "TARGET"(목표값 근접)
+OPTIMIZATION_DIRECTION = "MAX"
+
+# 5) 목표값 근접(TARGET) 선택 시에만 사용되는 목표값
+TARGET_VALUE = 0.0
+
+# 6) 유의수준
+ALPHA = 0.05
+
+# 7) 조건별 최소 표본수 (이보다 적으면 경고 후 해당 조건 제외)
+MIN_SAMPLE_SIZE = 2
+
+# 8) 결과 저장 폴더명
+OUTPUT_DIR = "anova_report_output"
+
+# ====================================================================
+
+
+def 한글폰트_설정():
+    """운영체제에서 사용 가능한 한글 폰트를 자동으로 탐색하여 설정합니다."""
+    후보_폰트 = ["Malgun Gothic", "AppleGothic", "NanumGothic", "NanumBarunGothic",
+                "Noto Sans CJK KR", "Noto Sans KR"]
+    설치된_폰트 = {f.name for f in fm.fontManager.ttflist}
+    for 이름 in 후보_폰트:
+        if 이름 in 설치된_폰트:
+            plt.rcParams["font.family"] = 이름
+            plt.rcParams["axes.unicode_minus"] = False
+            print(f"[안내] 한글 폰트 '{이름}' 를 적용했습니다.")
+            return
+    print("[경고] 사용 가능한 한글 폰트를 찾지 못했습니다. 그래프의 한글이 깨질 수 있습니다.")
+    plt.rcParams["axes.unicode_minus"] = False
+
+
+def 엑셀파일_탐색(파일명, 폴더):
+    """엑셀 파일 경로를 찾습니다. 파일명이 없으면 폴더 내 첫 xlsx 파일을 사용합니다."""
+    if 파일명:
+        경로 = os.path.join(폴더, 파일명)
+        if not os.path.exists(경로):
+            raise FileNotFoundError(f"지정한 엑셀 파일을 찾을 수 없습니다: {경로}")
+        return 경로
+    후보들 = glob.glob(os.path.join(폴더, "*.xlsx"))
+    후보들 = [f for f in 후보들 if not os.path.basename(f).startswith("~$")]
+    if not 후보들:
+        raise FileNotFoundError(f"폴더 내에 .xlsx 파일이 없습니다: {폴더}")
+    print(f"[안내] EXCEL_FILE_NAME이 지정되지 않아 자동으로 "
+          f"'{os.path.basename(후보들[0])}' 파일을 사용합니다.")
+    return 후보들[0]
+
+
+def 데이터_로드_및_변환(경로, 시트명=None):
+    """
+    wide format 엑셀 데이터를 읽어 long format(조건, 측정값)으로 변환합니다.
+    결측값은 제거하고, 조건별 표본수를 함께 반환합니다.
+    """
+    try:
+        wide_df = pd.read_excel(경로, sheet_name=시트명 if 시트명 else 0)
+    except Exception as e:
+        raise RuntimeError(f"엑셀 파일을 읽는 중 오류가 발생했습니다: {e}")
+
+    wide_df = wide_df.dropna(axis=1, how="all")
+
+    if wide_df.shape[1] < 1:
+        raise ValueError("엑셀 파일에서 유효한 조건(열)을 찾을 수 없습니다.")
+
+    조건목록 = [str(c) for c in wide_df.columns]
+
+    long_records = []
+    for 원본열, 조건 in zip(wide_df.columns, 조건목록):
+        값들 = pd.to_numeric(wide_df[원본열], errors="coerce").dropna().tolist()
+        for v in 값들:
+            long_records.append({"조건": 조건, "측정값": v})
+
+    long_df = pd.DataFrame(long_records)
+
+    if long_df.empty:
+        raise ValueError("엑셀 데이터에서 숫자형 관측값을 찾을 수 없습니다. "
+                          "열 제목이 조건명이고, 각 행에 숫자 데이터가 있는지 확인하십시오.")
+
+    표본수_표 = long_df.groupby("조건")["측정값"].count().rename("표본수").reset_index()
+    return long_df, wide_df, 조건목록, 표본수_표
+
+
+def 표본수_점검(long_df, 표본수_표, 최소표본수):
+    """조건별 표본수가 최소 기준 미만이면 경고 후 해당 조건을 분석에서 제외합니다."""
+    제외조건 = 표본수_표.loc[표본수_표["표본수"] < 최소표본수, "조건"].tolist()
+    if 제외조건:
+        print(f"[경고] 다음 조건은 표본수가 {최소표본수}개 미만이어서 분석에서 제외됩니다: {제외조건}")
+        long_df = long_df[~long_df["조건"].isin(제외조건)].copy()
+    남은조건수 = long_df["조건"].nunique()
+    if 남은조건수 < 2:
+        raise ValueError(f"분석 가능한 조건이 {남은조건수}개 뿐입니다. "
+                          f"One-way ANOVA를 수행하려면 최소 2개 이상의 조건이 필요합니다.")
+    return long_df, 제외조건
+
+
+def 기술통계_계산(long_df):
+    """조건별 평균, 표준편차, 표준오차, 최소/최대값, 95% 신뢰구간을 계산합니다."""
+    결과 = []
+    for 조건, 그룹 in long_df.groupby("조건"):
+        n = len(그룹)
+        평균 = 그룹["측정값"].mean()
+        표준편차 = 그룹["측정값"].std(ddof=1) if n > 1 else np.nan
+        표준오차 = 표준편차 / np.sqrt(n) if n > 1 and not np.isnan(표준편차) else np.nan
+        if n > 1 and not np.isnan(표준오차):
+            t_critical = stats.t.ppf(0.975, df=n - 1)
+            ci_하한 = 평균 - t_critical * 표준오차
+            ci_상한 = 평균 + t_critical * 표준오차
+        else:
+            ci_하한, ci_상한 = np.nan, np.nan
+        결과.append({
+            "조건": 조건, "표본수": n, "평균": 평균, "표준편차": 표준편차,
+            "표준오차": 표준오차, "최소값": 그룹["측정값"].min(), "최대값": 그룹["측정값"].max(),
+            "CI하한": ci_하한, "CI상한": ci_상한
+        })
+    return pd.DataFrame(결과).sort_values("조건").reset_index(drop=True)
+
+
+def 정규성_검정(long_df):
+    """조건별 Shapiro-Wilk 검정(및 표본수가 많을 경우 Anderson-Darling)을 수행합니다."""
+    결과 = []
+    for 조건, 그룹 in long_df.groupby("조건"):
+        값 = 그룹["측정값"].values
+        n = len(값)
+        if n < 3:
+            결과.append({"조건": 조건, "표본수": n, "검정방법": "표본수 부족(3개 미만)",
+                         "통계량": np.nan, "p값": np.nan, "정규성만족": "판정불가"})
+            continue
+        sw_stat, sw_p = stats.shapiro(값)
+        판정 = "만족" if sw_p >= 0.05 else "위배"
+        비고 = ""
+        if n >= 30:
+            ad_result = stats.anderson(값, dist="norm")
+            비고 = f" (Anderson-Darling 통계량={ad_result.statistic:.4f})"
+        결과.append({"조건": 조건, "표본수": n, "검정방법": f"Shapiro-Wilk{비고}",
+                     "통계량": sw_stat, "p값": sw_p, "정규성만족": 판정})
+    return pd.DataFrame(결과)
+
+
+def 등분산성_검정(long_df):
+    """Levene 검정과 Bartlett 검정을 수행합니다."""
+    그룹리스트 = [g["측정값"].values for _, g in long_df.groupby("조건") if len(g) > 1]
+    if len(그룹리스트) < 2:
+        return {"levene_stat": np.nan, "levene_p": np.nan,
+                "bartlett_stat": np.nan, "bartlett_p": np.nan, "등분산만족": "판정불가"}
+    levene_stat, levene_p = stats.levene(*그룹리스트)
+    try:
+        bartlett_stat, bartlett_p = stats.bartlett(*그룹리스트)
+    except Exception:
+        bartlett_stat, bartlett_p = np.nan, np.nan
+    판정 = "만족" if levene_p >= 0.05 else "위배"
+    return {"levene_stat": levene_stat, "levene_p": levene_p,
+            "bartlett_stat": bartlett_stat, "bartlett_p": bartlett_p, "등분산만족": 판정}
+
+
+def ANOVA_분석(long_df, 등분산만족, alpha):
+    """
+    등분산 가정 위배가 명확한 경우에만 Welch's ANOVA를 적용하고,
+    그 외(만족 또는 판정불가)에는 표준 ANOVA를 적용합니다.
+    """
+    model = smf.ols("측정값 ~ C(조건)", data=long_df).fit()
+    anova_lm = sm.stats.anova_lm(model, typ=2)
+
+    if 등분산만족 != "위배" or not PINGOUIN_AVAILABLE:
+        사용방법 = "표준 One-way ANOVA (Fisher)"
+        F값 = anova_lm.loc["C(조건)", "F"]
+        p값 = anova_lm.loc["C(조건)", "PR(>F)"]
+        df_between = anova_lm.loc["C(조건)", "df"]
+        df_within = anova_lm.loc["Residual", "df"]
+        SS_between = anova_lm.loc["C(조건)", "sum_sq"]
+        SS_within = anova_lm.loc["Residual", "sum_sq"]
+        표 = pd.DataFrame({
+            "구분": ["조건(집단 간)", "잔차(집단 내)"],
+            "제곱합": [SS_between, SS_within],
+            "자유도": [df_between, df_within],
+            "평균제곱": [SS_between / df_between, SS_within / df_within],
+            "F값": [F값, np.nan],
+            "p값": [p값, np.nan],
+        })
+    else:
+        사용방법 = "Welch's ANOVA (등분산 가정 위배로 인한 보정)"
+        welch = pg.welch_anova(dv="측정값", between="조건", data=long_df)
+        F값 = welch["F"].iloc[0]
+        p값 = welch["p-unc"].iloc[0]
+        df_between = welch["ddof1"].iloc[0]
+        df_within = welch["ddof2"].iloc[0]
+        표 = pd.DataFrame({
+            "구분": ["조건(집단 간, Welch 보정)", "잔차(집단 내, Welch 보정)"],
+            "제곱합": [np.nan, np.nan],
+            "자유도": [df_between, df_within],
+            "평균제곱": [np.nan, np.nan],
+            "F값": [F값, np.nan],
+            "p값": [p값, np.nan],
+        })
+
+    유의여부 = bool(p값 < alpha)
+    return 표, 사용방법, 유의여부, model, F값, p값, df_between, df_within
+
+
+def 효과크기_계산(model, df_between, df_within):
+    """eta-squared와 omega-squared를 계산합니다(등분산 검정 방법과 무관하게 서술적 효과크기로 산출)."""
+    anova_lm = sm.stats.anova_lm(model, typ=2)
+    SS_between = anova_lm.loc["C(조건)", "sum_sq"]
+    SS_total = anova_lm["sum_sq"].sum()
+    SS_within = anova_lm.loc["Residual", "sum_sq"]
+
+    eta_sq = SS_between / SS_total if SS_total > 0 else np.nan
+
+    MS_within = SS_within / df_within if df_within > 0 else np.nan
+    if not np.isnan(MS_within) and (SS_total + MS_within) > 0:
+        omega_sq = (SS_between - df_between * MS_within) / (SS_total + MS_within)
+        omega_sq = max(omega_sq, 0)
+    else:
+        omega_sq = np.nan
+
+    if np.isnan(eta_sq):
+        해석 = "판정불가"
+    elif eta_sq < 0.01:
+        해석 = "매우 작음"
+    elif eta_sq < 0.06:
+        해석 = "작음"
+    elif eta_sq < 0.14:
+        해석 = "중간"
+    else:
+        해석 = "큼"
+
+    return eta_sq, omega_sq, 해석
+
+
+def 사후검정_수행(long_df, 등분산만족, alpha):
+    """등분산 가정 위배가 명확한 경우에만 Games-Howell을, 그 외에는 Tukey HSD를 적용합니다."""
+    if 등분산만족 != "위배" or not PINGOUIN_AVAILABLE:
+        방법 = "Tukey HSD"
+        tukey = pairwise_tukeyhsd(endog=long_df["측정값"], groups=long_df["조건"], alpha=alpha)
+        결과표 = pd.DataFrame(data=tukey._results_table.data[1:],
+                            columns=tukey._results_table.data[0])
+        결과표 = 결과표.rename(columns={
+            "group1": "조건1", "group2": "조건2", "meandiff": "평균차",
+            "p-adj": "p값", "lower": "CI하한", "upper": "CI상한", "reject": "유의여부"
+        })
+        결과표["유의여부"] = 결과표["유의여부"].map({True: "유의함", False: "유의하지않음"})
+    else:
+        방법 = "Games-Howell"
+        gh = pg.pairwise_gameshowell(dv="측정값", between="조건", data=long_df)
+        결과표 = gh[["A", "B", "diff", "pval"]].copy()
+        결과표.columns = ["조건1", "조건2", "평균차", "p값"]
+        결과표["유의여부"] = 결과표["p값"].apply(lambda p: "유의함" if p < alpha else "유의하지않음")
+
+    return 방법, 결과표
+
+
+def 최적조건_선정(desc_df, 유의여부, 방법, 사후검정표, 방향, 목표값, alpha):
+    """
+    목표 방향(MAX/MIN/TARGET)에 따라 최적조건 및 통계적으로 동등한 조건군을 선정합니다.
+    """
+    desc = desc_df.copy()
+
+    if 방향 == "MAX":
+        desc["점수"] = desc["평균"]
+        방향설명 = "평균값이 가장 큰(최대화) 조건"
+    elif 방향 == "MIN":
+        desc["점수"] = -desc["평균"]
+        방향설명 = "평균값이 가장 작은(최소화) 조건"
+    elif 방향 == "TARGET":
+        desc["점수"] = -np.abs(desc["평균"] - 목표값)
+        방향설명 = f"목표값({목표값})에 가장 근접한 조건"
+    else:
+        raise ValueError("OPTIMIZATION_DIRECTION은 'MAX', 'MIN', 'TARGET' 중 하나여야 합니다.")
+
+    desc_sorted = desc.sort_values("점수", ascending=False).reset_index(drop=True)
+    최우수조건 = desc_sorted.iloc[0]["조건"]
+
+    if not 유의여부:
+        선정근거 = (f"ANOVA 결과 조건 간 통계적으로 유의한 차이가 확인되지 않았습니다(p ≥ {alpha}). "
+                    f"따라서 통계적 우열을 단정할 수 없으며, {방향설명}인 '{최우수조건}'을 "
+                    f"참고용 최적조건으로 제시합니다.")
+        동등조건군 = [최우수조건]
+    else:
+        동등조건군 = {최우수조건}
+        if 사후검정표 is not None and not 사후검정표.empty:
+            for _, row in 사후검정표.iterrows():
+                조건1, 조건2, p = row.get("조건1"), row.get("조건2"), row.get("p값", np.nan)
+                if pd.isna(p):
+                    continue
+                if 조건1 == 최우수조건 and p >= alpha:
+                    동등조건군.add(조건2)
+                elif 조건2 == 최우수조건 and p >= alpha:
+                    동등조건군.add(조건1)
+        동등조건군 = sorted(동등조건군)
+        선정근거 = (f"ANOVA 결과 조건 간 통계적으로 유의한 차이가 확인되었습니다(p < {alpha}). "
+                    f"{방향설명}인 '{최우수조건}'을 기준으로 {방법} 사후검정을 수행한 결과, "
+                    f"통계적으로 유의한 차이가 없는(동등하게 우수한) 조건은 "
+                    f"{', '.join(동등조건군)} 입니다. 이를 '최적조건 그룹'으로 제시합니다.")
+
+    최적조건표 = desc_sorted[desc_sorted["조건"].isin(동등조건군)][
+        ["조건", "평균", "표준편차", "표본수", "CI하한", "CI상한"]
+    ].reset_index(drop=True)
+
+    return {
+        "최우수조건": 최우수조건,
+        "동등조건군": 동등조건군,
+        "선정근거": 선정근거,
+        "최적조건표": 최적조건표,
+        "전체정렬표": desc_sorted,
+    }
+
+
+def 그래프_박스플롯(long_df, 저장경로):
+    """조건별 박스플롯(이상치 포함)을 생성합니다."""
+    plt.figure(figsize=(8, 5))
+    순서 = sorted(long_df["조건"].unique())
+    sns.boxplot(data=long_df, x="조건", y="측정값", order=순서, showmeans=True,
+                meanprops={"marker": "D", "markerfacecolor": "white", "markeredgecolor": "black"})
+    sns.stripplot(data=long_df, x="조건", y="측정값", order=순서, color="black",
+                  size=4, alpha=0.5, jitter=True)
+    plt.title("조건별 박스플롯")
+    plt.xlabel("조건")
+    plt.ylabel(RESPONSE_NAME)
+    plt.xticks(rotation=30, ha="right")
+    plt.tight_layout()
+    plt.savefig(저장경로, dpi=120)
+    plt.close()
+
+
+def 그래프_평균비교_막대(desc_df, 최적조건목록, 저장경로):
+    """조건별 평균 비교 막대그래프(오차막대 포함, 최적조건군 강조)를 생성합니다."""
+    desc_sorted = desc_df.sort_values("조건").reset_index(drop=True)
+    색상 = ["#ff7f0e" if c in 최적조건목록 else "#4c72b0" for c in desc_sorted["조건"]]
+    오차 = (desc_sorted["CI상한"] - desc_sorted["CI하한"]) / 2
+
+    plt.figure(figsize=(8, 5))
+    plt.bar(desc_sorted["조건"], desc_sorted["평균"], yerr=오차, capsize=5, color=색상)
+    plt.title("조건별 평균 비교 (오차막대: 95% 신뢰구간, 주황색: 최적조건군)")
+    plt.xlabel("조건")
+    plt.ylabel(f"{RESPONSE_NAME} 평균")
+    plt.xticks(rotation=30, ha="right")
+    plt.tight_layout()
+    plt.savefig(저장경로, dpi=120)
+    plt.close()
+
+
+def 그래프_QQplot(model, 저장경로):
+    """잔차에 대한 Q-Q plot을 생성합니다."""
+    잔차 = model.resid
+    plt.figure(figsize=(6, 6))
+    sm.qqplot(잔차, line="45", fit=True)
+    plt.title("잔차 Q-Q Plot (정규성 확인)")
+    plt.tight_layout()
+    plt.savefig(저장경로, dpi=120)
+    plt.close()
+
+
+def HTML_보고서_생성(정보):
+    """분석 결과를 하나의 HTML 파일로 생성합니다."""
+
+    def df_to_html(df):
+        return df.to_html(
+            index=False,
+            float_format=lambda x: f"{x:.4f}" if isinstance(x, (int, float, np.floating)) else x,
+            border=0, classes="result-table"
+        )
+
+    방향_표시 = {"MAX": "최대화", "MIN": "최소화",
+                "TARGET": f"목표값({정보['목표값']}) 근접"}[정보["방향"]]
+
+    유의문구 = (f"p값({정보['p값']:.4f})이 유의수준({정보['alpha']}) 미만이므로 조건 간 평균에 "
+               f"통계적으로 유의한 차이가 있습니다." if 정보["유의여부"] else
+               f"p값({정보['p값']:.4f})이 유의수준({정보['alpha']}) 이상이므로 조건 간 평균에 "
+               f"통계적으로 유의한 차이가 있다고 보기 어렵습니다.")
+
+    사후검정_섹션 = ""
+    if 정보["유의여부"] and 정보["사후검정표"] is not None and not 정보["사후검정표"].empty:
+        사후검정_섹션 = f"""
+        <h2>5. 사후검정 결과 ({정보['사후방법']})</h2>
+        {df_to_html(정보['사후검정표'])}
+        """
+    elif 정보["유의여부"]:
+        사후검정_섹션 = "<h2>5. 사후검정 결과</h2><p>사후검정을 수행할 수 없었습니다.</p>"
+
+    제외조건_문구 = (f"<p>표본수 부족으로 분석에서 제외된 조건: {', '.join(정보['제외조건'])}</p>"
+                    if 정보["제외조건"] else "")
+
+    html = f"""
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<title>One-way ANOVA 분석 보고서</title>
+<style>
+    body {{ font-family: '맑은 고딕', 'Malgun Gothic', sans-serif; margin: 40px; color: #222; line-height: 1.6; }}
+    h1 {{ color: #1a3c6e; border-bottom: 3px solid #1a3c6e; padding-bottom: 10px; }}
+    h2 {{ color: #2c5aa0; margin-top: 40px; border-left: 5px solid #2c5aa0; padding-left: 10px; }}
+    table.result-table {{ border-collapse: collapse; width: 100%; margin: 15px 0; }}
+    table.result-table th, table.result-table td {{ border: 1px solid #ccc; padding: 8px 12px; text-align: center; }}
+    table.result-table th {{ background-color: #2c5aa0; color: white; }}
+    table.result-table tr:nth-child(even) {{ background-color: #f2f6fb; }}
+    .highlight-box {{ background-color: #fff4e5; border: 2px solid #ff7f0e; border-radius: 8px;
+                       padding: 20px; margin: 20px 0; }}
+    .info-box {{ background-color: #eef4fb; border-radius: 8px; padding: 15px; margin: 15px 0; }}
+    img {{ max-width: 700px; display: block; margin: 15px auto; border: 1px solid #ddd; border-radius: 6px; }}
+    .footer {{ margin-top: 50px; color: #888; font-size: 0.85em; text-align: center; }}
+</style>
+</head>
+<body>
+
+<h1>One-way ANOVA 분석 보고서</h1>
+<div class="info-box">
+    <p><b>분석 파일:</b> {정보['파일명']}</p>
+    <p><b>반응변수:</b> {RESPONSE_NAME}</p>
+    <p><b>분석 조건 목록:</b> {', '.join(정보['조건목록'])}</p>
+    <p><b>최적화 목표 방향:</b> {방향_표시}</p>
+    <p><b>보고서 생성 시각:</b> {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
+    {제외조건_문구}
+</div>
+
+<h2>1. 데이터 개요 및 조건별 표본수</h2>
+{df_to_html(정보['표본수표'])}
+
+<h2>2. 조건별 기술통계</h2>
+{df_to_html(정보['desc_df'])}
+
+<h2>3. 사전 가정 검토</h2>
+<h3>3-1. 정규성 검정 (Shapiro-Wilk)</h3>
+{df_to_html(정보['정규성표'])}
+<h3>3-2. 등분산성 검정 (Levene / Bartlett)</h3>
+<div class="info-box">
+    <p>Levene 검정: 통계량 = {정보['등분산결과']['levene_stat']:.4f}, p값 = {정보['등분산결과']['levene_p']:.4f}</p>
+    <p>Bartlett 검정: 통계량 = {정보['등분산결과']['bartlett_stat']:.4f}, p값 = {정보['등분산결과']['bartlett_p']:.4f}</p>
+    <p><b>등분산 가정: {정보['등분산결과']['등분산만족']}</b></p>
+    <p><b>선택된 분석 방법: {정보['사용방법']}</b></p>
+</div>
+
+<h2>4. ANOVA 분석 결과</h2>
+{df_to_html(정보['anova_표'])}
+<div class="info-box"><p><b>{유의문구}</b></p></div>
+
+{사후검정_섹션}
+
+<h2>6. 효과크기</h2>
+<div class="info-box">
+    <p>Eta-squared (η²) = {정보['eta_sq']:.4f} ({정보['효과크기해석']})</p>
+    <p>Omega-squared (ω²) = {정보['omega_sq']:.4f}</p>
+    <p>※ 효과크기는 조건(요인)이 반응변수 전체 변동 중 설명하는 비율을 나타냅니다.</p>
+</div>
+
+<h2>7. 시각화 결과</h2>
+<h3>7-1. 조건별 박스플롯</h3>
+<img src="{정보['이미지경로들']['boxplot']}" alt="박스플롯">
+<h3>7-2. 조건별 평균 비교 (최적조건군 강조)</h3>
+<img src="{정보['이미지경로들']['barplot']}" alt="평균비교 막대그래프">
+<h3>7-3. 잔차 Q-Q Plot</h3>
+<img src="{정보['이미지경로들']['qqplot']}" alt="Q-Q plot">
+
+<h2>8. 최적조건 선정 결과</h2>
+<div class="highlight-box">
+    <p>{정보['최적조건결과']['선정근거']}</p>
+    {df_to_html(정보['최적조건결과']['최적조건표'])}
+</div>
+
+<h3>참고: 전체 조건 순위 (목표 방향 기준)</h3>
+{df_to_html(정보['최적조건결과']['전체정렬표'][['조건', '평균', '표준편차', '표본수']])}
+
+<div class="footer">본 보고서는 파이썬 자동화 스크립트에 의해 생성되었습니다.</div>
+</body>
+</html>
+"""
+    return html
+
+
+def main():
+    print("=" * 70)
+    print(" One-way ANOVA 분석 및 HTML 보고서 생성을 시작합니다.")
+    print("=" * 70)
+
+    한글폰트_설정()
+
+    현재폴더 = os.path.dirname(os.path.abspath(__file__))
+    출력폴더 = os.path.join(현재폴더, OUTPUT_DIR)
+    os.makedirs(출력폴더, exist_ok=True)
+
+    try:
+        엑셀경로 = 엑셀파일_탐색(EXCEL_FILE_NAME, 현재폴더)
+        print(f"[안내] 분석 대상 파일: {os.path.basename(엑셀경로)}")
+
+        long_df, wide_df, 조건목록, 표본수표 = 데이터_로드_및_변환(엑셀경로, SHEET_NAME)
+        long_df, 제외조건 = 표본수_점검(long_df, 표본수표, MIN_SAMPLE_SIZE)
+
+        desc_df = 기술통계_계산(long_df)
+        정규성표 = 정규성_검정(long_df)
+        등분산결과 = 등분산성_검정(long_df)
+
+        anova_표, 사용방법, 유의여부, model, F값, p값, df_b, df_w = ANOVA_분석(
+            long_df, 등분산결과["등분산만족"], ALPHA)
+
+        eta_sq, omega_sq, 효과크기해석 = 효과크기_계산(model, df_b, df_w)
+
+        사후방법, 사후검정표 = None, None
+        if 유의여부:
+            try:
+                사후방법, 사후검정표 = 사후검정_수행(long_df, 등분산결과["등분산만족"], ALPHA)
+            except Exception as e:
+                print(f"[경고] 사후검정 수행 중 오류가 발생했습니다: {e}")
+
+        최적조건결과 = 최적조건_선정(desc_df, 유의여부, 사후방법,
+                                 사후검정표, OPTIMIZATION_DIRECTION, TARGET_VALUE, ALPHA)
+
+        boxplot_path = os.path.join(출력폴더, "boxplot.png")
+        barplot_path = os.path.join(출력폴더, "barplot.png")
+        qqplot_path = os.path.join(출력폴더, "qqplot.png")
+
+        그래프_박스플롯(long_df, boxplot_path)
+        그래프_평균비교_막대(desc_df, 최적조건결과["동등조건군"], barplot_path)
+        그래프_QQplot(model, qqplot_path)
+
+        이미지경로들 = {
+            "boxplot": os.path.basename(boxplot_path),
+            "barplot": os.path.basename(barplot_path),
+            "qqplot": os.path.basename(qqplot_path),
+        }
+
+        정보 = {
+            "파일명": os.path.basename(엑셀경로), "조건목록": 조건목록,
+            "표본수표": 표본수표, "제외조건": 제외조건, "desc_df": desc_df,
+            "정규성표": 정규성표, "등분산결과": 등분산결과, "사용방법": 사용방법,
+            "anova_표": anova_표, "F값": F값, "p값": p값, "유의여부": 유의여부,
+            "사후방법": 사후방법, "사후검정표": 사후검정표,
+            "eta_sq": eta_sq, "omega_sq": omega_sq, "효과크기해석": 효과크기해석,
+            "최적조건결과": 최적조건결과, "이미지경로들": 이미지경로들,
+            "alpha": ALPHA, "방향": OPTIMIZATION_DIRECTION, "목표값": TARGET_VALUE,
+        }
+
+        html = HTML_보고서_생성(정보)
+
+        보고서경로 = os.path.join(출력폴더, "ANOVA_분석보고서.html")
+        with open(보고서경로, "w", encoding="utf-8") as f:
+            f.write(html)
+
+        print(f"[완료] HTML 보고서가 생성되었습니다: {보고서경로}")
+        webbrowser.open("file://" + os.path.abspath(보고서경로))
+
+    except FileNotFoundError as e:
+        print(f"[오류] 파일을 찾을 수 없습니다: {e}")
+    except ValueError as e:
+        print(f"[오류] 데이터 처리 중 문제가 발생했습니다: {e}")
+    except Exception as e:
+        print(f"[오류] 예기치 못한 오류가 발생했습니다: {e}")
+        import traceback
+        traceback.print_exc()
+
+
+if __name__ == "__main__":
+    main()

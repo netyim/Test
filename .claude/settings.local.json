@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -c ' *)",
+      "Bash(python \"C:\\\\Users\\\\netyi\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\C--01-VSCode-ANOVA-project-3\\\\5db4e07b-4bb8-4900-84ac-59b45e0ea86a\\\\scratchpad\\\\test_anova3.py\")"
+    ]
+  }
+}

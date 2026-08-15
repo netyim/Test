@@ -1,0 +1,587 @@
+# -*- coding: utf-8 -*-
+"""
+anova_report.py
+================================================================
+일원배치 분산분석(One-way ANOVA) + HTML 보고서 자동 생성 코드
+----------------------------------------------------------------
+[사전 설치]
+    pip install pandas numpy scipy statsmodels matplotlib seaborn pingouin openpyxl
+
+[폴더 구조 - combined_anova]
+    combined_anova/
+        anova_report.py     <- 본 파일
+        데이터.xlsx           <- 학습용 데이터 (폴더 내 유일한 xlsx 파일 사용)
+        report/
+            report_anova_YYYY-MM-DD_HHMM.html   <- 자동 생성 및 자동 오픈됨
+
+[데이터 규칙]
+    - 반응변수(RESPONSE_COL): 연속형 수치 컬럼 1개
+    - 요인(FACTOR_COL): 그룹을 구분하는 범주형(문자형) 컬럼 1개
+    - RESPONSE_COL, FACTOR_COL을 None으로 두면 데이터 타입을 기준으로 자동 인식함
+      (숫자형 컬럼 1개 -> 반응변수, 문자형 컬럼 1개 -> 요인)
+    - 요인의 수준(그룹) 수는 데이터에서 자동으로 인식됨
+================================================================
+"""
+
+import warnings
+import base64
+import webbrowser
+from io import BytesIO
+from pathlib import Path
+from datetime import datetime
+
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.font_manager as fm
+from scipy import stats
+import statsmodels.api as sm
+from statsmodels.formula.api import ols
+from statsmodels.stats.multicomp import pairwise_tukeyhsd
+import pingouin as pg
+
+warnings.filterwarnings("ignore")
+
+# ================================================================
+# 0. 사용자 설정 (컬럼명을 직접 지정하거나, None으로 두면 자동 인식)
+# ================================================================
+RESPONSE_COL = None    # 예: "Y" 또는 "측정값" 등 반응변수 컬럼명
+FACTOR_COL = None      # 예: "그룹" 또는 "처리조건" 등 요인 컬럼명
+ALPHA = 0.05            # 유의수준
+
+# ================================================================
+# 1. 경로 설정 (상대경로만 사용, 절대경로 금지)
+# ================================================================
+BASE_DIR = Path(__file__).resolve().parent
+REPORT_DIR = BASE_DIR / "report"
+REPORT_DIR.mkdir(exist_ok=True)
+
+
+# ================================================================
+# 2. 한글 폰트 설정 (그래프 한글 깨짐 방지)
+# ================================================================
+def set_korean_font():
+    """그래프에 한글이 깨지지 않도록 설치된 한글 폰트를 자동으로 탐색해 적용한다."""
+    candidates = ["Malgun Gothic", "AppleGothic", "NanumGothic",
+                   "Noto Sans CJK KR", "Noto Sans KR"]
+    available = {f.name for f in fm.fontManager.ttflist}
+    chosen = next((c for c in candidates if c in available), None)
+    plt.rcParams["font.family"] = chosen if chosen else "DejaVu Sans"
+    plt.rcParams["axes.unicode_minus"] = False
+    if chosen is None:
+        print("[경고] 한글 폰트를 찾지 못했습니다. NanumGothic 등의 설치를 권장합니다.")
+
+
+set_korean_font()
+
+
+# ================================================================
+# 3. 숫자 표기 규칙 (보고서 공통 포맷터)
+# ================================================================
+def fmt_stat(x, nd=2):
+    """평균, 표준편차, F값 등 일반 통계량 - 소수 둘째자리"""
+    if x is None or (isinstance(x, float) and np.isnan(x)):
+        return "-"
+    return f"{x:.{nd}f}"
+
+
+def fmt_p(x):
+    """P-value - 소수 셋째자리, 0.001 미만은 <0.001로 표기"""
+    if x is None or (isinstance(x, float) and np.isnan(x)):
+        return "-"
+    if x < 0.001:
+        return "<0.001"
+    return f"{x:.3f}"
+
+
+def fmt_int(x):
+    """표본수, 자유도 등 정수 표기"""
+    if x is None or (isinstance(x, float) and np.isnan(x)):
+        return "-"
+    return f"{int(round(x))}"
+
+
+# ================================================================
+# 4. 데이터 로딩 및 컬럼 자동 인식
+# ================================================================
+def find_data_file(base_dir: Path) -> Path:
+    """폴더 내에서 학습용 데이터 엑셀 파일을 찾는다 (임시파일 ~$ 제외)."""
+    candidates = [p for p in base_dir.glob("*.xlsx") if not p.name.startswith("~$")]
+    if not candidates:
+        raise FileNotFoundError(
+            f"'{base_dir}' 폴더에 데이터 엑셀 파일(.xlsx)이 없습니다. "
+            "분석할 데이터 파일을 넣어주세요."
+        )
+    if len(candidates) > 1:
+        print(f"[안내] 엑셀 파일이 {len(candidates)}개 발견되어 '{candidates[0].name}'을 데이터로 사용합니다.")
+    return candidates[0]
+
+
+def detect_columns(df: pd.DataFrame, response_col, factor_col):
+    """
+    반응변수/요인 컬럼을 지정하지 않은 경우, 데이터 타입을 기준으로 자동 인식한다.
+    - 숫자형(dtype이 수치) 컬럼 1개 -> 반응변수
+    - 문자형(범주형) 컬럼 1개 -> 요인
+    자동 인식이 모호한 경우(숫자형/문자형 컬럼이 여러 개인 경우)에는
+    스크립트 상단의 RESPONSE_COL, FACTOR_COL을 직접 지정하도록 예외를 발생시킨다.
+    """
+    if response_col is not None and factor_col is not None:
+        return response_col, factor_col
+
+    numeric_cols = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]
+    object_cols = [c for c in df.columns if c not in numeric_cols]
+
+    if response_col is None:
+        if len(numeric_cols) != 1:
+            raise ValueError(
+                f"숫자형 컬럼이 {len(numeric_cols)}개 발견되어 반응변수를 자동으로 특정할 수 없습니다. "
+                f"스크립트 상단의 RESPONSE_COL 변수에 반응변수 컬럼명을 직접 지정해 주세요. "
+                f"(발견된 숫자형 컬럼: {numeric_cols})"
+            )
+        response_col = numeric_cols[0]
+
+    if factor_col is None:
+        if len(object_cols) != 1:
+            raise ValueError(
+                f"문자형(범주형) 컬럼이 {len(object_cols)}개 발견되어 요인을 자동으로 특정할 수 없습니다. "
+                f"스크립트 상단의 FACTOR_COL 변수에 요인 컬럼명을 직접 지정해 주세요. "
+                f"(발견된 문자형 컬럼: {object_cols})"
+            )
+        factor_col = object_cols[0]
+
+    return response_col, factor_col
+
+
+def load_data():
+    """데이터 엑셀 파일을 읽고 반응변수/요인 컬럼을 확정한다."""
+    data_path = find_data_file(BASE_DIR)
+    df = pd.read_excel(data_path, engine="openpyxl")
+    df.columns = [str(c).strip() for c in df.columns]
+
+    response_col, factor_col = detect_columns(df, RESPONSE_COL, FACTOR_COL)
+
+    df = df[[factor_col, response_col]].dropna().reset_index(drop=True)
+    df[factor_col] = df[factor_col].astype(str)
+    df[response_col] = df[response_col].astype(float)
+
+    levels = sorted(df[factor_col].unique().tolist())
+    print(f"[데이터 로딩] 파일: {data_path.name} / 표본수: {len(df)} / "
+          f"반응변수: {response_col} / 요인: {factor_col} / 수준(그룹) 수: {len(levels)} {levels}")
+
+    if len(levels) < 2:
+        raise ValueError("요인의 수준(그룹)이 2개 이상이어야 ANOVA를 수행할 수 있습니다.")
+
+    return df, response_col, factor_col, levels, data_path.name
+
+
+# ================================================================
+# 5. 기술통계 (그룹별 평균/표준편차/표본수)
+# ================================================================
+def compute_descriptive_stats(df, response_col, factor_col, levels):
+    """그룹별 표본수, 평균, 표준편차, 표준오차, 95% 신뢰구간을 계산한다."""
+    rows = []
+    for lvl in levels:
+        sub = df.loc[df[factor_col] == lvl, response_col]
+        n = len(sub)
+        mean = sub.mean()
+        std = sub.std(ddof=1)
+        se = std / np.sqrt(n) if n > 0 else np.nan
+        ci = stats.t.ppf(0.975, n - 1) * se if n > 1 else np.nan
+        rows.append([lvl, n, mean, std, se, mean - ci if not np.isnan(ci) else np.nan,
+                     mean + ci if not np.isnan(ci) else np.nan])
+    return pd.DataFrame(rows, columns=["그룹", "표본수", "평균", "표준편차", "표준오차",
+                                        "95%CI_하한", "95%CI_상한"])
+
+
+# ================================================================
+# 6. 가정 검토 (정규성 검정, 등분산성 검정)
+# ================================================================
+def check_normality(df, response_col, factor_col, levels):
+    """
+    그룹별 정규성을 Shapiro-Wilk 검정으로 확인한다.
+    표본수가 3 미만이면 검정이 불가능하므로 결과를 '-'로 표기하고,
+    5000을 초과하면 Shapiro-Wilk의 신뢰도가 떨어지므로 경고만 남긴다.
+    """
+    rows = []
+    warnings_list = []
+    for lvl in levels:
+        sub = df.loc[df[factor_col] == lvl, response_col]
+        n = len(sub)
+        if n < 3:
+            rows.append([lvl, n, np.nan, np.nan])
+            warnings_list.append(f"그룹 '{lvl}'의 표본수({n})가 3 미만이라 정규성 검정을 수행할 수 없습니다.")
+            continue
+        stat, p = stats.shapiro(sub)
+        rows.append([lvl, n, stat, p])
+        if p < ALPHA:
+            warnings_list.append(f"그룹 '{lvl}'은 Shapiro-Wilk 검정 결과 정규성 가정을 위배합니다 (p={fmt_p(p)}).")
+    normality_df = pd.DataFrame(rows, columns=["그룹", "표본수", "W통계량", "P값"])
+    return normality_df, warnings_list
+
+
+def check_homogeneity(df, response_col, factor_col, levels):
+    """
+    Levene 검정을 통해 그룹 간 등분산성을 확인한다.
+    Levene 검정은 정규성 가정에 크게 의존하지 않아 실무에서 널리 쓰이는 방법이다.
+    """
+    groups = [df.loc[df[factor_col] == lvl, response_col].values for lvl in levels]
+    stat, p = stats.levene(*groups)
+    is_equal_var = p >= ALPHA
+    return stat, p, is_equal_var
+
+
+# ================================================================
+# 7. 표준 ANOVA (statsmodels) 및 효과크기(eta squared)
+# ================================================================
+def run_standard_anova(df, response_col, factor_col):
+    """
+    statsmodels의 OLS + anova_lm을 이용해 표준 일원배치 ANOVA를 수행하고,
+    ANOVA 표(SS, DF, MS, F, P)와 잔차(residual)를 반환한다.
+    """
+    formula = f"{response_col} ~ C({factor_col})"
+    model = ols(formula, data=df).fit()
+    anova_table = sm.stats.anova_lm(model, typ=2)
+
+    ss_effect = anova_table.loc[f"C({factor_col})", "sum_sq"]
+    ss_resid = anova_table.loc["Residual", "sum_sq"]
+    df_effect = anova_table.loc[f"C({factor_col})", "df"]
+    df_resid = anova_table.loc["Residual", "df"]
+    ms_effect = ss_effect / df_effect
+    ms_resid = ss_resid / df_resid
+    f_value = anova_table.loc[f"C({factor_col})", "F"]
+    p_value = anova_table.loc[f"C({factor_col})", "PR(>F)"]
+
+    anova_df = pd.DataFrame([
+        ["요인(Between Groups)", df_effect, ss_effect, ms_effect, f_value, p_value],
+        ["오차(Within Groups)", df_resid, ss_resid, ms_resid, np.nan, np.nan],
+        ["총(Total)", df_effect + df_resid, ss_effect + ss_resid, np.nan, np.nan, np.nan],
+    ], columns=["Source", "DF", "SS", "MS", "F", "P"])
+
+    # eta squared: 총 변동 중 요인이 설명하는 비율. 일원배치에서는 partial eta squared와 동일함
+    eta_sq = ss_effect / (ss_effect + ss_resid)
+
+    return model, anova_df, eta_sq, p_value
+
+
+def run_welch_anova(df, response_col, factor_col):
+    """
+    등분산 가정이 위배될 때 사용하는 Welch's ANOVA (pingouin 라이브러리 활용).
+    분산이 그룹마다 다를 때도 안정적인 F검정 결과를 제공한다.
+    """
+    result = pg.welch_anova(data=df, dv=response_col, between=factor_col)
+    return result
+
+
+# ================================================================
+# 8. 사후검정 (Tukey HSD / Games-Howell)
+# ================================================================
+def run_tukey_posthoc(df, response_col, factor_col):
+    """등분산 가정이 만족될 때 사용하는 Tukey HSD 사후검정."""
+    tukey = pairwise_tukeyhsd(endog=df[response_col], groups=df[factor_col], alpha=ALPHA)
+    result_df = pd.DataFrame(data=tukey._results_table.data[1:],
+                              columns=tukey._results_table.data[0])
+    return result_df
+
+
+def run_games_howell_posthoc(df, response_col, factor_col):
+    """등분산 가정이 위배될 때 사용하는 Games-Howell 사후검정 (pingouin 라이브러리 활용)."""
+    result_df = pg.pairwise_gameshowell(data=df, dv=response_col, between=factor_col)
+    return result_df
+
+
+# ================================================================
+# 9. 그림 -> base64 인코딩 (HTML 삽입용)
+# ================================================================
+def fig_to_base64(fig, dpi=110):
+    """matplotlib figure를 base64 문자열로 인코딩해 HTML <img> 태그에 바로 삽입할 수 있게 한다."""
+    buf = BytesIO()
+    fig.savefig(buf, format="png", dpi=dpi, bbox_inches="tight")
+    plt.close(fig)
+    buf.seek(0)
+    return base64.b64encode(buf.read()).decode("utf-8")
+
+
+# ================================================================
+# 10. 시각화 (박스플롯, 평균 비교 막대그래프, 잔차 Q-Q plot)
+# ================================================================
+def plot_boxplot(df, response_col, factor_col, levels):
+    """그룹별 분포를 한눈에 비교할 수 있는 박스플롯을 그린다."""
+    fig, ax = plt.subplots(figsize=(6, 4.2))
+    data = [df.loc[df[factor_col] == lvl, response_col].values for lvl in levels]
+    ax.boxplot(data, labels=levels, patch_artist=True,
+               boxprops=dict(facecolor="#4472C4", alpha=0.6))
+    ax.set_xlabel(factor_col)
+    ax.set_ylabel(response_col)
+    ax.set_title("그룹별 박스플롯", fontsize=11)
+    return fig_to_base64(fig)
+
+
+def plot_mean_bar(desc_df):
+    """그룹별 평균과 표준오차를 오차막대로 표시한 막대그래프를 그린다."""
+    fig, ax = plt.subplots(figsize=(6, 4.2))
+    ax.bar(desc_df["그룹"], desc_df["평균"], yerr=desc_df["표준오차"],
+           capsize=5, color="#4472C4", alpha=0.8)
+    ax.set_xlabel("그룹")
+    ax.set_ylabel("평균 (± 표준오차)")
+    ax.set_title("그룹별 평균 비교", fontsize=11)
+    return fig_to_base64(fig)
+
+
+def plot_residual_qq(model):
+    """ANOVA 모델 잔차의 정규성을 시각적으로 확인하는 Q-Q plot을 그린다."""
+    resid = np.asarray(model.resid)
+    fig, ax = plt.subplots(figsize=(6, 4.2))
+    stats.probplot(resid, dist="norm", plot=ax)
+    ax.set_title("잔차 정규확률도 (Q-Q plot)", fontsize=11)
+    return fig_to_base64(fig)
+
+
+# ================================================================
+# 11. 최종 해석 문구 자동 생성
+# ================================================================
+def build_interpretation(factor_col, response_col, p_value, eta_sq,
+                          normal_ok, equal_var_ok, used_welch, posthoc_used):
+    """
+    분석 결과를 종합해 사람이 읽기 쉬운 최종 해석 문구를 자동으로 생성한다.
+    통계적 유의성 판정, 가정 위배 여부, 효과크기 수준(작음/보통/큼)을 함께 안내한다.
+    """
+    lines = []
+
+    if p_value < ALPHA:
+        lines.append(f"유의수준 {ALPHA}에서 '{factor_col}'에 따른 '{response_col}'의 평균 차이는 "
+                      f"통계적으로 유의합니다 (p={fmt_p(p_value)}).")
+    else:
+        lines.append(f"유의수준 {ALPHA}에서 '{factor_col}'에 따른 '{response_col}'의 평균 차이는 "
+                      f"통계적으로 유의하지 않습니다 (p={fmt_p(p_value)}).")
+
+    if eta_sq < 0.01:
+        effect_level = "매우 작은"
+    elif eta_sq < 0.06:
+        effect_level = "작은"
+    elif eta_sq < 0.14:
+        effect_level = "중간 정도의"
+    else:
+        effect_level = "큰"
+    lines.append(f"효과크기(eta squared = {fmt_stat(eta_sq, 3)})는 {effect_level} 수준으로 해석됩니다.")
+
+    if not normal_ok:
+        lines.append("일부 그룹에서 정규성 가정이 위배되어 결과 해석 시 주의가 필요합니다. "
+                      "표본수가 충분히 크다면 중심극한정리에 의해 ANOVA 결과는 비교적 안정적일 수 있습니다.")
+
+    if not equal_var_ok:
+        lines.append("등분산성 가정이 위배되어 표준 ANOVA 대신 Welch's ANOVA 결과를 함께 참고하는 것을 권장합니다."
+                      if used_welch else "등분산성 가정이 위배되었습니다.")
+
+    if posthoc_used == "tukey":
+        lines.append("사후검정은 등분산 가정이 만족되어 Tukey HSD를 적용했습니다.")
+    elif posthoc_used == "games_howell":
+        lines.append("사후검정은 등분산 가정이 위배되어 Games-Howell을 적용했습니다.")
+
+    return " ".join(lines)
+
+
+# ================================================================
+# 12. HTML 표/섹션 생성 헬퍼
+# ================================================================
+def df_to_html(df: pd.DataFrame, formatters: dict = None):
+    """DataFrame을 보고서 스타일의 HTML 표로 변환한다."""
+    d = df.copy()
+    if formatters:
+        for col, fn in formatters.items():
+            if col in d.columns:
+                d[col] = d[col].apply(fn)
+    html = d.to_html(index=False, classes="tbl", border=0, na_rep="-")
+    return f'<div class="table-wrap">{html}</div>'
+
+
+def img_tag(b64, cls="basic-plot"):
+    """base64로 인코딩된 이미지를 HTML <img> 태그로 감싼다."""
+    return f'<div class="{cls}"><img src="data:image/png;base64,{b64}" style="width:100%;"></div>'
+
+
+HTML_CSS = """
+<style>
+  @page { size: A4; margin: 15mm; }
+  body { width: 190mm; margin: 0 auto; font-family: 'Malgun Gothic','NanumGothic',sans-serif;
+         color:#222; line-height:1.5; }
+  h1 { font-size:14pt; border-bottom:2px solid #333; padding-bottom:6px; }
+  h2 { font-size:12pt; margin-top:26px; background:#eef2f8; padding:5px 8px; }
+  h3 { font-size:12pt; margin-top:16px; }
+  p, li { font-size:10pt; }
+  table.tbl { font-size:10pt; border-collapse:collapse; width:auto; margin:8px 0; }
+  table.tbl th, table.tbl td { border:1px solid #bbb; padding:4px 8px; text-align:center; white-space:nowrap; }
+  table.tbl th { background:#4472C4; color:white; }
+  .table-wrap { overflow-x:auto; max-width:100%; margin-bottom:10px; padding-bottom:4px; }
+  .basic-plot { width:48%; display:inline-block; vertical-align:top; margin:1% 1%; text-align:center; }
+  .judge { font-size:10.5pt; background:#fff7e6; border:1px solid #e0c46c; padding:10px; margin:10px 0; }
+  .warn { font-size:10pt; background:#fdecea; border:1px solid #e0a3a3; padding:8px; margin:8px 0; }
+  .section { page-break-inside: avoid; margin-bottom:18px; }
+  @media print { body{ width:auto; } }
+</style>
+"""
+
+
+# ================================================================
+# 13. 메인 실행 흐름
+# ================================================================
+def main():
+    # ---- 데이터 로딩 ----
+    df, response_col, factor_col, levels, data_filename = load_data()
+    report_sections = []
+
+    # ---- 1. 데이터 개요 ----
+    desc_df = compute_descriptive_stats(df, response_col, factor_col, levels)
+    report_sections.append(f"""
+    <div class="section">
+    <h2>1. 데이터 개요</h2>
+    <p>데이터 파일: <b>{data_filename}</b> / 전체 표본수: <b>{len(df)}</b> /
+    반응변수: <b>{response_col}</b> / 요인: <b>{factor_col}</b> /
+    그룹(수준) 수: <b>{len(levels)}개</b> ({', '.join(levels)})</p>
+    </div>""")
+
+    # ---- 2. 기술통계 ----
+    report_sections.append(f"""
+    <div class="section">
+    <h2>2. 기술통계 (그룹별 평균/표준편차/표본수)</h2>
+    {df_to_html(desc_df, {"평균": fmt_stat, "표준편차": fmt_stat, "표준오차": fmt_stat,
+                           "95%CI_하한": fmt_stat, "95%CI_상한": fmt_stat, "표본수": fmt_int})}
+    </div>""")
+
+    # ---- 3. 가정 검토 (정규성, 등분산성) ----
+    normality_df, normality_warnings = check_normality(df, response_col, factor_col, levels)
+    levene_stat, levene_p, is_equal_var = check_homogeneity(df, response_col, factor_col, levels)
+    normal_ok = len(normality_warnings) == 0
+
+    warn_html = ""
+    if normality_warnings:
+        warn_html += '<div class="warn"><b>[정규성 가정 위배 경고]</b><ul>' + \
+                     "".join(f"<li>{w}</li>" for w in normality_warnings) + "</ul></div>"
+    if not is_equal_var:
+        warn_html += (f'<div class="warn"><b>[등분산성 가정 위배 경고]</b> Levene 검정 결과 '
+                      f'그룹 간 분산이 동일하지 않습니다 (통계량={fmt_stat(levene_stat)}, p={fmt_p(levene_p)}). '
+                      f'표준 ANOVA 대신 Welch\'s ANOVA 결과를 함께 확인하시기 바랍니다.</div>')
+
+    report_sections.append(f"""
+    <div class="section">
+    <h2>3. 가정 검토 (정규성 검정 / 등분산성 검정)</h2>
+    <h3>3-1. 정규성 검정 (Shapiro-Wilk, 그룹별)</h3>
+    {df_to_html(normality_df, {"W통계량": fmt_stat, "P값": fmt_p, "표본수": fmt_int})}
+    <h3>3-2. 등분산성 검정 (Levene)</h3>
+    {df_to_html(pd.DataFrame([[fmt_stat(levene_stat), fmt_p(levene_p),
+                                "등분산 가정 만족" if is_equal_var else "등분산 가정 위배"]],
+                              columns=["Levene 통계량", "P값", "판정"]))}
+    {warn_html if warn_html else '<p>정규성 및 등분산성 가정에 특별한 위배사항이 발견되지 않았습니다.</p>'}
+    </div>""")
+
+    # ---- 4. ANOVA 본 분석 (표준 ANOVA + 필요시 Welch's ANOVA) ----
+    model, anova_df, eta_sq, p_value = run_standard_anova(df, response_col, factor_col)
+
+    welch_html = ""
+    used_welch = False
+    if not is_equal_var:
+        used_welch = True
+        welch_result = run_welch_anova(df, response_col, factor_col)
+        welch_html = f"""
+        <h3>4-2. Welch's ANOVA (등분산 가정 위배 시 대체 검정)</h3>
+        <p>등분산성 가정이 위배되어 분산의 이질성을 보정한 Welch's ANOVA를 추가로 실행한 결과입니다.</p>
+        {df_to_html(welch_result, {"F": fmt_stat, "p-unc": fmt_p, "ddof1": fmt_stat, "ddof2": fmt_stat})}
+        """
+
+    significant = p_value < ALPHA
+    judge_text = (f"유의수준 {ALPHA} 기준, F={fmt_stat(anova_df.loc[0, 'F'])}, p={fmt_p(p_value)}로 "
+                  f"그룹 간 '{response_col}' 평균에 "
+                  f"{'통계적으로 유의한 차이가 있습니다.' if significant else '통계적으로 유의한 차이가 없습니다.'}")
+
+    report_sections.append(f"""
+    <div class="section">
+    <h2>4. ANOVA 본 분석</h2>
+    <h3>4-1. 표준 ANOVA 표</h3>
+    {df_to_html(anova_df, {"DF": fmt_stat, "SS": fmt_stat, "MS": fmt_stat, "F": fmt_stat, "P": fmt_p})}
+    <div class="judge">{judge_text}</div>
+    {welch_html}
+    </div>""")
+
+    # ---- 5. 사후검정 (유의한 경우에만 실행) ----
+    posthoc_used = None
+    if significant:
+        if is_equal_var:
+            posthoc_used = "tukey"
+            posthoc_df = run_tukey_posthoc(df, response_col, factor_col)
+            posthoc_html = f"""
+            <h3>5-1. Tukey HSD 사후검정</h3>
+            <p>등분산 가정이 만족되어 Tukey HSD 사후검정을 실행했습니다. 'reject' 열이 True인
+            그룹 조합은 유의수준 {ALPHA}에서 평균 차이가 통계적으로 유의함을 의미합니다.</p>
+            {df_to_html(posthoc_df)}
+            """
+        else:
+            posthoc_used = "games_howell"
+            posthoc_df = run_games_howell_posthoc(df, response_col, factor_col)
+            posthoc_html = f"""
+            <h3>5-1. Games-Howell 사후검정</h3>
+            <p>등분산 가정이 위배되어 분산 이질성에 강건한 Games-Howell 사후검정을 실행했습니다.
+            'pval' 열이 {ALPHA} 미만인 그룹 조합은 평균 차이가 통계적으로 유의함을 의미합니다.</p>
+            {df_to_html(posthoc_df, {"mean(A)": fmt_stat, "mean(B)": fmt_stat, "diff": fmt_stat,
+                                      "se": fmt_stat, "T": fmt_stat, "df": fmt_stat, "pval": fmt_p,
+                                      "hedges": fmt_stat})}
+            """
+        report_sections.append(f"""
+        <div class="section">
+        <h2>5. 사후검정 (Post-hoc Test)</h2>
+        {posthoc_html}
+        </div>""")
+    else:
+        report_sections.append("""
+        <div class="section"><h2>5. 사후검정 (Post-hoc Test)</h2>
+        <div class="judge">ANOVA 결과가 통계적으로 유의하지 않아 사후검정을 수행하지 않았습니다.</div>
+        </div>""")
+
+    # ---- 6. 효과크기 ----
+    report_sections.append(f"""
+    <div class="section">
+    <h2>6. 효과크기 (Effect Size)</h2>
+    {df_to_html(pd.DataFrame([[fmt_stat(eta_sq, 3)]], columns=["eta squared (η²)"]))}
+    <p>eta squared는 전체 변동 중 요인이 설명하는 비율을 의미하며, 일반적으로
+    0.01 미만은 매우 작은 효과, 0.01~0.06은 작은 효과, 0.06~0.14는 중간 효과,
+    0.14 이상은 큰 효과로 해석합니다 (Cohen의 기준).</p>
+    </div>""")
+
+    # ---- 7. 시각화 ----
+    box_img = plot_boxplot(df, response_col, factor_col, levels)
+    bar_img = plot_mean_bar(desc_df)
+    qq_img = plot_residual_qq(model)
+    report_sections.append(f"""
+    <div class="section">
+    <h2>7. 시각화</h2>
+    {img_tag(box_img)}{img_tag(bar_img)}
+    {img_tag(qq_img)}
+    </div>""")
+
+    # ---- 8. 최종 해석 ----
+    interpretation = build_interpretation(factor_col, response_col, p_value, eta_sq,
+                                           normal_ok, is_equal_var, used_welch, posthoc_used)
+    report_sections.append(f"""
+    <div class="section">
+    <h2>8. 최종 해석</h2>
+    <div class="judge">{interpretation}</div>
+    </div>""")
+
+    # ---- 최종 HTML 조립 및 저장/자동오픈 ----
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H%M")
+    report_path = REPORT_DIR / f"report_anova_{timestamp}.html"
+    html = f"""<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8">
+<title>ANOVA 통합 분석 보고서</title>{HTML_CSS}</head>
+<body>
+<h1>ANOVA(분산분석) 통합 분석 보고서 (생성: {timestamp})</h1>
+{''.join(report_sections)}
+</body></html>"""
+
+    report_path.write_text(html, encoding="utf-8")
+    print(f"[보고서 생성] {report_path}")
+    webbrowser.open(report_path.resolve().as_uri())
+
+
+if __name__ == "__main__":
+    main()

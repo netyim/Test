@@ -1,0 +1,313 @@
+
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<title>One-way ANOVA 분석 보고서</title>
+<style>
+    body { font-family: '맑은 고딕', 'Malgun Gothic', sans-serif; margin: 40px; color: #222; line-height: 1.6; }
+    h1 { color: #1a3c6e; border-bottom: 3px solid #1a3c6e; padding-bottom: 10px; }
+    h2 { color: #2c5aa0; margin-top: 40px; border-left: 5px solid #2c5aa0; padding-left: 10px; }
+    table.result-table { border-collapse: collapse; width: 100%; margin: 15px 0; }
+    table.result-table th, table.result-table td { border: 1px solid #ccc; padding: 8px 12px; text-align: center; }
+    table.result-table th { background-color: #2c5aa0; color: white; }
+    table.result-table tr:nth-child(even) { background-color: #f2f6fb; }
+    .highlight-box { background-color: #fff4e5; border: 2px solid #ff7f0e; border-radius: 8px;
+                       padding: 20px; margin: 20px 0; }
+    .info-box { background-color: #eef4fb; border-radius: 8px; padding: 15px; margin: 15px 0; }
+    img { max-width: 700px; display: block; margin: 15px auto; border: 1px solid #ddd; border-radius: 6px; }
+    .footer { margin-top: 50px; color: #888; font-size: 0.85em; text-align: center; }
+</style>
+</head>
+<body>
+
+<h1>One-way ANOVA 분석 보고서</h1>
+<div class="info-box">
+    <p><b>분석 파일:</b> data.xlsx</p>
+    <p><b>반응변수:</b> 측정값</p>
+    <p><b>분석 조건 목록:</b> C, D, E</p>
+    <p><b>최적화 목표 방향:</b> 최대화</p>
+    <p><b>보고서 생성 시각:</b> 2026-08-04 08:29:47</p>
+    
+</div>
+
+<h2>1. 데이터 개요 및 조건별 표본수</h2>
+<table class="dataframe result-table">
+  <thead>
+    <tr style="text-align: right;">
+      <th>조건</th>
+      <th>표본수</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>C</td>
+      <td>10</td>
+    </tr>
+    <tr>
+      <td>D</td>
+      <td>10</td>
+    </tr>
+    <tr>
+      <td>E</td>
+      <td>10</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>2. 조건별 기술통계</h2>
+<table class="dataframe result-table">
+  <thead>
+    <tr style="text-align: right;">
+      <th>조건</th>
+      <th>표본수</th>
+      <th>평균</th>
+      <th>표준편차</th>
+      <th>표준오차</th>
+      <th>최소값</th>
+      <th>최대값</th>
+      <th>CI하한</th>
+      <th>CI상한</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>C</td>
+      <td>10</td>
+      <td>6.0668</td>
+      <td>0.5693</td>
+      <td>0.1800</td>
+      <td>5.2420</td>
+      <td>7.1270</td>
+      <td>5.6596</td>
+      <td>6.4740</td>
+    </tr>
+    <tr>
+      <td>D</td>
+      <td>10</td>
+      <td>5.4759</td>
+      <td>0.3188</td>
+      <td>0.1008</td>
+      <td>4.7870</td>
+      <td>5.8540</td>
+      <td>5.2479</td>
+      <td>5.7039</td>
+    </tr>
+    <tr>
+      <td>E</td>
+      <td>10</td>
+      <td>7.4713</td>
+      <td>0.5609</td>
+      <td>0.1774</td>
+      <td>6.4550</td>
+      <td>8.4050</td>
+      <td>7.0700</td>
+      <td>7.8726</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>3. 사전 가정 검토</h2>
+<h3>3-1. 정규성 검정 (Shapiro-Wilk)</h3>
+<table class="dataframe result-table">
+  <thead>
+    <tr style="text-align: right;">
+      <th>조건</th>
+      <th>표본수</th>
+      <th>검정방법</th>
+      <th>통계량</th>
+      <th>p값</th>
+      <th>정규성만족</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>C</td>
+      <td>10</td>
+      <td>Shapiro-Wilk</td>
+      <td>0.9675</td>
+      <td>0.8669</td>
+      <td>만족</td>
+    </tr>
+    <tr>
+      <td>D</td>
+      <td>10</td>
+      <td>Shapiro-Wilk</td>
+      <td>0.8909</td>
+      <td>0.1734</td>
+      <td>만족</td>
+    </tr>
+    <tr>
+      <td>E</td>
+      <td>10</td>
+      <td>Shapiro-Wilk</td>
+      <td>0.9657</td>
+      <td>0.8489</td>
+      <td>만족</td>
+    </tr>
+  </tbody>
+</table>
+<h3>3-2. 등분산성 검정 (Levene / Bartlett)</h3>
+<div class="info-box">
+    <p>Levene 검정: 통계량 = 1.0934, p값 = 0.3495</p>
+    <p>Bartlett 검정: 통계량 = 3.1894, p값 = 0.2030</p>
+    <p><b>등분산 가정: 만족</b></p>
+    <p><b>선택된 분석 방법: 표준 One-way ANOVA (Fisher)</b></p>
+</div>
+
+<h2>4. ANOVA 분석 결과</h2>
+<table class="dataframe result-table">
+  <thead>
+    <tr style="text-align: right;">
+      <th>구분</th>
+      <th>제곱합</th>
+      <th>자유도</th>
+      <th>평균제곱</th>
+      <th>F값</th>
+      <th>p값</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>조건(집단 간)</td>
+      <td>21.0113</td>
+      <td>2.0000</td>
+      <td>10.5057</td>
+      <td>42.5714</td>
+      <td>0.0000</td>
+    </tr>
+    <tr>
+      <td>잔차(집단 내)</td>
+      <td>6.6630</td>
+      <td>27.0000</td>
+      <td>0.2468</td>
+      <td>NaN</td>
+      <td>NaN</td>
+    </tr>
+  </tbody>
+</table>
+<div class="info-box"><p><b>p값(0.0000)이 유의수준(0.05) 미만이므로 조건 간 평균에 통계적으로 유의한 차이가 있습니다.</b></p></div>
+
+
+        <h2>5. 사후검정 결과 (Tukey HSD)</h2>
+        <table class="dataframe result-table">
+  <thead>
+    <tr style="text-align: right;">
+      <th>조건1</th>
+      <th>조건2</th>
+      <th>평균차</th>
+      <th>p값</th>
+      <th>CI하한</th>
+      <th>CI상한</th>
+      <th>유의여부</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>C</td>
+      <td>D</td>
+      <td>-0.5909</td>
+      <td>0.0337</td>
+      <td>-1.1417</td>
+      <td>-0.0401</td>
+      <td>유의함</td>
+    </tr>
+    <tr>
+      <td>C</td>
+      <td>E</td>
+      <td>1.4045</td>
+      <td>0.0000</td>
+      <td>0.8537</td>
+      <td>1.9553</td>
+      <td>유의함</td>
+    </tr>
+    <tr>
+      <td>D</td>
+      <td>E</td>
+      <td>1.9954</td>
+      <td>0.0000</td>
+      <td>1.4446</td>
+      <td>2.5462</td>
+      <td>유의함</td>
+    </tr>
+  </tbody>
+</table>
+        
+
+<h2>6. 효과크기</h2>
+<div class="info-box">
+    <p>Eta-squared (η²) = 0.7592 (큼)</p>
+    <p>Omega-squared (ω²) = 0.7348</p>
+    <p>※ 효과크기는 조건(요인)이 반응변수 전체 변동 중 설명하는 비율을 나타냅니다.</p>
+</div>
+
+<h2>7. 시각화 결과</h2>
+<h3>7-1. 조건별 박스플롯</h3>
+<img src="boxplot.png" alt="박스플롯">
+<h3>7-2. 조건별 평균 비교 (최적조건군 강조)</h3>
+<img src="barplot.png" alt="평균비교 막대그래프">
+<h3>7-3. 잔차 Q-Q Plot</h3>
+<img src="qqplot.png" alt="Q-Q plot">
+
+<h2>8. 최적조건 선정 결과</h2>
+<div class="highlight-box">
+    <p>ANOVA 결과 조건 간 통계적으로 유의한 차이가 확인되었습니다(p < 0.05). 평균값이 가장 큰(최대화) 조건인 'E'을 기준으로 Tukey HSD 사후검정을 수행한 결과, 통계적으로 유의한 차이가 없는(동등하게 우수한) 조건은 E 입니다. 이를 '최적조건 그룹'으로 제시합니다.</p>
+    <table class="dataframe result-table">
+  <thead>
+    <tr style="text-align: right;">
+      <th>조건</th>
+      <th>평균</th>
+      <th>표준편차</th>
+      <th>표본수</th>
+      <th>CI하한</th>
+      <th>CI상한</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>E</td>
+      <td>7.4713</td>
+      <td>0.5609</td>
+      <td>10</td>
+      <td>7.0700</td>
+      <td>7.8726</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+
+<h3>참고: 전체 조건 순위 (목표 방향 기준)</h3>
+<table class="dataframe result-table">
+  <thead>
+    <tr style="text-align: right;">
+      <th>조건</th>
+      <th>평균</th>
+      <th>표준편차</th>
+      <th>표본수</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>E</td>
+      <td>7.4713</td>
+      <td>0.5609</td>
+      <td>10</td>
+    </tr>
+    <tr>
+      <td>C</td>
+      <td>6.0668</td>
+      <td>0.5693</td>
+      <td>10</td>
+    </tr>
+    <tr>
+      <td>D</td>
+      <td>5.4759</td>
+      <td>0.3188</td>
+      <td>10</td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="footer">본 보고서는 파이썬 자동화 스크립트에 의해 생성되었습니다.</div>
+</body>
+</html>
